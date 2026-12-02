@@ -238,11 +238,24 @@ bool waveTrack(const Track& t) {
 }
 
 // Called on the UI thread: history and blacklist are not accessed by the worker.
+// Prefer completion over a 30-second stream; a very short play is only weak implicit feedback.
+double wavePlayScore(int64_t listened, int64_t duration, bool imported) {
+    if (duration > 0 && listened >= duration * 0.8) return 2.5;
+    if (listen::counts(listened, duration)) return 1.0;
+    if (!imported && listened < 15000) return -1.5;
+    return 0.0;
+}
+
+std::wstring waveArtist(const Track& t) {
+    return t.artists.empty() ? std::wstring{} : foldForSearch(toWide(t.artists[0].name));
+}
+
 struct WaveTaste {
     std::vector<Track> familiar;
     std::vector<Track> seeds;
     std::unordered_set<std::wstring> known;
     std::unordered_set<std::wstring> avoided;
+    std::unordered_map<std::wstring, double> artistAffinity;
 };
 WaveTaste waveTaste() {
     struct Rated { Track track; double score = 0; int streams = 0; int skips = 0; bool liked = false; };
@@ -259,8 +272,10 @@ WaveTaste waveTaste() {
         if (play.track >= tracks.size()) continue;
         auto& c = counts[play.track];
         const double recent = 0.5 + 0.5 * static_cast<double>(i - begin + 1) / std::max<size_t>(1, plays.size() - begin);
-        if (listen::counts(play.listenedMs, tracks[play.track].durationMs)) { ++c.streams; c.score += recent; }
-        else if (!play.imported && play.listenedMs < 15000) { ++c.skips; c.score -= recent; }
+        const double signal = wavePlayScore(play.listenedMs, tracks[play.track].durationMs, play.imported);
+        if (signal > 0) ++c.streams;
+        else if (signal < 0) ++c.skips;
+        c.score += recent * signal;
     }
     WaveTaste taste;
     for (const auto& [index, c] : counts) {
@@ -274,7 +289,7 @@ WaveTaste waveTaste() {
         r.score += c.score;
         r.streams += c.streams;
         r.skips += c.skips;
-        r.liked = ctx().library.isLiked(r.track.id);
+        r.liked = r.liked || ctx().library.isLiked(r.track.id);
     }
     const auto& liked = source::loggedIn() ? wave().liked : ctx().library.liked();
     for (const auto& t : liked) {
@@ -289,9 +304,18 @@ WaveTaste waveTaste() {
     // The playing song is a fallback for a new profile, not a positive listening event.
     std::vector<Rated> ranked;
     for (auto& [key, r] : ratings) {
-        if (r.skips > r.streams && !r.liked) { taste.avoided.insert(key); continue; }
-        if (!r.liked && r.streams == 0) continue;
-        r.score = std::min(12.0, r.score) + (r.liked ? 5.0 : 0.0);
+        // A single short listen is not an explicit dislike. Repeated skips outweigh weak positive signals.
+        if (!r.liked && r.skips >= 2 && r.skips > r.streams && r.score < 0) {
+            taste.avoided.insert(key);
+            continue;
+        }
+        if (!r.liked && (r.streams == 0 || r.score <= 0)) continue;
+        r.score = std::clamp(r.score, -8.0, 12.0) + (r.liked ? 8.0 : 0.0);
+        const auto artist = waveArtist(r.track);
+        if (!artist.empty()) {
+            auto& affinity = taste.artistAffinity[artist];
+            affinity = std::min(12.0, affinity + std::max(0.0, r.score));
+        }
         ranked.push_back(std::move(r));
     }
     // Random tie-breaking gives equally liked songs a chance on each refill.
@@ -342,23 +366,51 @@ std::vector<Track> waveMix(WaveTaste taste, WaveFetch fetched, const std::vector
     std::mt19937 rng(std::random_device{}());
     std::shuffle(similar.begin(), similar.end(), rng);
     std::shuffle(explore.begin(), explore.end(), rng);
+    // Modest preference for artists with positive evidence. Leave unknown artists eligible, and keep exploration random.
+    auto affinity = [&](const Track& t) {
+        const auto it = taste.artistAffinity.find(waveArtist(t));
+        return it == taste.artistAffinity.end() ? 0.0 : it->second;
+    };
+    std::stable_partition(similar.begin(), similar.end(), [&](const Track& t) { return affinity(t) >= 4.0; });
     std::vector<Track> out;
+    int familiarCount = 0, similarCount = 0, exploreCount = 0;
+    // Include the previous batch's tail when spacing artists. Do not constrain the user to one genre.
+    std::vector<std::wstring> recentArtists;
+    const auto rememberArtist = [&](const Track& t) {
+        recentArtists.push_back(waveArtist(t));
+        if (recentArtists.size() > 2) recentArtists.erase(recentArtists.begin());
+    };
+    for (size_t i = exclude.size() > 2 ? exclude.size() - 2 : 0; i < exclude.size(); ++i) rememberArtist(exclude[i]);
     // Target per 20 songs: 7 familiar, 12 similar new, 1 from a more diverse seed. Fall back if a pool is empty.
     for (int i = 0; i < 20; ++i) {
         auto* pool = i == 19 ? &explore : (i % 3 == 0 ? &familiar : &similar);
         if (pool->empty()) pool = !similar.empty() ? &similar : !familiar.empty() ? &familiar : &explore;
         if (pool->empty()) break;
-        // Avoid consecutive songs by the same first artist where possible.
-        const auto artist = [](const Track& t) { return t.artists.empty() ? std::string{} : t.artists[0].name; };
-        auto at = pool->begin();
-        if (!out.empty()) {
-            const auto last = artist(out.back());
-            auto different = std::find_if(pool->begin(), pool->end(), [&](const Track& t) { return artist(t) != last; });
-            if (different != pool->end()) at = different;
+        // Avoid the last two first artists where possible, even across refill boundaries.
+        auto at = std::find_if(pool->begin(), pool->end(), [&](const Track& t) {
+            const auto artist = waveArtist(t);
+            return artist.empty() || std::find(recentArtists.begin(), recentArtists.end(), artist) == recentArtists.end();
+        });
+        if (at == pool->end()) {
+            at = pool->begin();
+            if (!recentArtists.empty()) {
+                auto different = std::find_if(pool->begin(), pool->end(), [&](const Track& t) {
+                    return waveArtist(t) != recentArtists.back();
+                });
+                if (different != pool->end()) at = different;
+            }
         }
+        const char* category;
+        if (pool == &familiar) { ++familiarCount; category = "familiar"; }
+        else if (pool == &similar) { ++similarCount; category = "similar"; }
+        else { ++exploreCount; category = "explore"; }
+        ST_LOG_INFO("mywave", "selected {}: {} / {}", category, at->artistLine(), at->name);
+        rememberArtist(*at);
         out.push_back(std::move(*at));
         pool->erase(at);
     }
+    ST_LOG_INFO("mywave", "batch: familiar={} similar={} explore={} avoided={} excluded={}",
+                familiarCount, similarCount, exploreCount, taste.avoided.size(), exclude.size());
     return out;
 }
 
@@ -372,15 +424,16 @@ void requestWave(bool initial, int attempt = 0) {
     }
     auto taste = waveTaste();
     std::vector<std::string> seeds;
-    std::unordered_set<std::string> artists;
+    std::unordered_set<std::wstring> artists;
     auto consider = [&](const Track& t, bool diverse) {
         if (seeds.size() >= 3 || !waveTrack(t) || w.tried.contains(t.id) || taste.avoided.contains(smart::songKey(t))) return;
         if (!source::activeApi() && !isYtmSeed(t.id)) return;
-        const std::string artist = t.artists.empty() ? "" : t.artists[0].name;
+        const auto artist = waveArtist(t);
         if (diverse && !artist.empty() && artists.contains(artist)) return;
         artists.insert(artist);
         w.tried.insert(t.id);
         seeds.push_back(t.id);
+        ST_LOG_INFO("mywave", "seed: {} / {}", t.artistLine(), t.name);
     };
     // Two strong seeds; the third comes from a different, less dominant artist when available.
     for (const auto& t : taste.seeds) { if (seeds.size() >= 2) break; consider(t, true); }
@@ -399,6 +452,8 @@ void requestWave(bool initial, int attempt = 0) {
         toast(tr(L"Dalga için önce bir şarkı dinle veya beğen."), true);
         return;
     }
+    ST_LOG_INFO("mywave", "request: initial={} seeds={} known={} familiar={} avoided={} artists={}",
+                initial, seeds.size(), taste.known.size(), taste.familiar.size(), taste.avoided.size(), taste.artistAffinity.size());
     w.pending = true;
     const auto gen = w.generation;
     auto* api = source::activeApi();
