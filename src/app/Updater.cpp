@@ -491,7 +491,16 @@ const Asset* pickAsset(const Release& r) {
     return zip ? zip : exe;
 }
 
+bool selfUpdateEnabled() noexcept {
+#ifdef ST_UPDATER_PROTOCOL_TEST
+    return true;  // Only the standalone updater protocol test binary, never the player/setup.
+#else
+    return false; // No trusted MyWave release channel yet. Do not install upstream binaries.
+#endif
+}
+
 std::string updateUrl() {
+    if (!selfUpdateEnabled()) return {};
     std::string url = env(L"SHADETUBE_UPDATE_URL");
     return url.empty() ? std::string(kLatestUrl) : url;
 }
@@ -499,6 +508,7 @@ std::string updateUrl() {
 std::string userAgent() { return "ShadeTube/" + currentVersion() + " (+https://github.com/shadesofdeath/ShadeTube)"; }
 
 CheckResult check(std::string_view runningVersion) {
+    if (!selfUpdateEnabled()) fail(tr(L"MyWave: özel güncelleme kanalı hazır olana kadar otomatik ve elle güncellemeler kapalı."));
     const std::string url = updateUrl();
     http::HttpRequest req;
     req.url = url;
@@ -857,6 +867,7 @@ fs::path swapExe(const fs::path& target, const fs::path& replacement) {
 }
 
 void downloadAndInstall(const Release& release, const fs::path& target, const ProgressFn& progress, const CancelToken& cancel) {
+    if (!selfUpdateEnabled()) fail(tr(L"MyWave: özel güncelleme kanalı hazır olana kadar otomatik ve elle güncellemeler kapalı."));
     const Asset* asset = pickAsset(release);
     if (!asset) fail(tr(L"Bu sürümde Windows paketi yok."));
     const fs::path dir = target.parent_path();

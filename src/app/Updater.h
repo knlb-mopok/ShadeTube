@@ -65,7 +65,8 @@ Release parseRelease(std::string_view json);   // throws on malformed JSON / a m
 // "installer": ShadeTube-<ver>-setup.exe), an arm64 build or a checksum file. nullptr when there is none.
 const Asset* pickAsset(const Release& r);
 std::vector<std::string> findSha256(std::string_view text);   // 64-hex tokens on lines that mention sha256
-std::string updateUrl();   // SHADETUBE_UPDATE_URL, else the GitHub API latest-release URL
+bool selfUpdateEnabled() noexcept;   // MyWave: fail closed until a trusted fork release channel exists
+std::string updateUrl();   // empty in MyWave; SHADETUBE_UPDATE_URL / upstream URL only in protocol tests
 std::string userAgent();   // "ShadeTube/<ver> (+https://github.com/shadesofdeath/ShadeTube)"
 
 enum class CheckStatus { UpToDate, Available, NoReleases };

@@ -216,6 +216,10 @@ void announce(bool manual) {
 }
 
 void startCheck(bool manual) {
+    if (!updater::selfUpdateEnabled()) {
+        if (manual) toast(tr(L"MyWave: özel güncelleme kanalı hazır olana kadar otomatik ve elle güncellemeler kapalı."));
+        return;
+    }
     auto& s = state();
     if (s.phase == Phase::Checking || s.phase == Phase::Downloading) return;
     s.phase = Phase::Checking;
@@ -267,6 +271,10 @@ void onProgress(int64_t done, int64_t total) {
 }
 
 void startUpdate() {
+    if (!updater::selfUpdateEnabled()) {
+        toast(tr(L"MyWave: özel güncelleme kanalı hazır olana kadar otomatik ve elle güncellemeler kapalı."));
+        return;
+    }
     auto& s = state();
     if (s.phase != Phase::Available) return;
     const updater::Release release = s.release;
@@ -389,6 +397,10 @@ void confirmUninstall() {
 // ---- Section ---------------------------------------------------------------------------------------------------
 
 void buildUpdateRow(ui::Column* c) {
+    if (!updater::selfUpdateEnabled()) {
+        c->add<AboutRow>(tr(L"Güncellemeler"), tr(L"MyWave: özel güncelleme kanalı hazır olana kadar otomatik ve elle güncellemeler kapalı."));
+        return;
+    }
     auto& s = state();
     const auto& st = Settings::get();
     const std::wstring version = toWide(s.release.version);
@@ -492,6 +504,10 @@ void initUpdater() {
     ctx().persistHooks.push_back([] {
         if (const auto& cancel = state().cancel) cancel->cancel();
     });
+    if (!updater::selfUpdateEnabled()) {
+        ST_LOG_INFO("update", "MyWave update guard active: built-in update channel disabled");
+        return;
+    }
     // Automatic check: once, ~20 s after startup (off the startup path), at most once a day.
     ctx().housekeepingHooks.push_back([] {
         auto& s = state();
@@ -507,12 +523,14 @@ void initUpdater() {
 void buildAboutSection(ui::Column* c, const std::function<void()>& rebuild) {
     pageRebuild() = rebuild;
     const std::string version = updater::currentVersion();
-    c->add<SettingRow>(L"ShadeTube " + toWide(version),
+    c->add<SettingRow>(L"ShadeTube " + toWide(version) + L" | MyWave 0.3-dev",
                        tr(L"Direct2D + DirectWrite ile yazılmış yerel Windows uygulaması. Katalog: MusicBrainz, Cover Art Archive, "
                           L"ListenBrainz ve Wikimedia Commons (açık veri). Ses: YouTube (YoutubeExplode C++). Sözler: LRCLIB."));
-    settingsToggle(c, tr(L"Güncellemeleri otomatik denetle"),
-                   tr(L"Açılışta, günde en fazla bir kez GitHub'daki yeni sürümlere bakılır. Yalnızca sürüm bilgisi istenir."),
-                   Settings::get().updateCheck, [](bool v) { Settings::get().updateCheck = v; });
+    if (updater::selfUpdateEnabled()) {
+        settingsToggle(c, tr(L"Güncellemeleri otomatik denetle"),
+                       tr(L"Açılışta, günde en fazla bir kez GitHub'daki yeni sürümlere bakılır. Yalnızca sürüm bilgisi istenir."),
+                       Settings::get().updateCheck, [](bool v) { Settings::get().updateCheck = v; });
+    }
     buildUpdateRow(c->add<UpdateSlot>());   // refreshed in place by refreshUpdateRow()
     buildInstallRow(c);
 }
