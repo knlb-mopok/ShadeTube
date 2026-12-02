@@ -545,7 +545,12 @@ bool selfUpdateEnabled() noexcept {
 #ifdef ST_UPDATER_PROTOCOL_TEST
     return true;  // Only the standalone updater protocol test binary, never the player/setup.
 #else
-    return false; // No trusted MyWave release channel yet. Do not install upstream binaries.
+    // Explicit opt-in for a disposable profile; the public/default build remains fail-closed.
+    wchar_t optIn[2]{};
+    wchar_t profile[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", profile, MAX_PATH);
+    return GetEnvironmentVariableW(L"SHADETUBE_MYWAVE_UPDATE_TEST", optIn, 2) == 1 &&
+           optIn[0] == L'1' && n > 0 && n < MAX_PATH;
 #endif
 }
 
@@ -933,6 +938,14 @@ fs::path swapExe(const fs::path& target, const fs::path& replacement) {
 
 void downloadAndInstall(const Release& release, const fs::path& target, const ProgressFn& progress, const CancelToken& cancel) {
     if (!selfUpdateEnabled()) fail(tr(L"MyWave: özel güncelleme kanalı hazır olana kadar otomatik ve elle güncellemeler kapalı."));
+#ifndef ST_UPDATER_PROTOCOL_TEST
+    // Never install to an arbitrary path or downgrade the running MyWave executable.
+    const std::string running = currentMyWaveVersion();
+    if (target.empty() || target != currentExe() || myWaveReleaseVersion("mywave-v" + running).empty() ||
+        myWaveReleaseVersion(release.tag) != release.version || release.version.empty() ||
+        compareVersions(release.version, running) <= 0)
+        fail("MyWave: invalid update target or version.");
+#endif
     const Asset* asset = pickAsset(release);
     if (!asset) fail(tr(L"Bu sürümde Windows paketi yok."));
     const fs::path dir = target.parent_path();
@@ -966,6 +979,10 @@ void downloadAndInstall(const Release& release, const fs::path& target, const Pr
         if (zip) create(fresh);
         ST_LOG_INFO("update", "downloading {} ({} bytes) from {}", asset->name, asset->size, asset->url);
         download(asset->url, downloaded, progress, cancel);
+#ifndef ST_UPDATER_PROTOCOL_TEST
+        if (fs::file_size(downloaded) != static_cast<uintmax_t>(asset->size))
+            fail("MyWave: downloaded package size mismatch.");
+#endif
         const std::string hash = sha256File(downloaded);
         if (!asset->sha256.empty() && hash != asset->sha256) fail(tr(L"İndirilen dosyanın SHA-256 özeti GitHub'dakiyle tutmuyor."));
         if (!release.notesSha256.empty() && std::find(release.notesSha256.begin(), release.notesSha256.end(), hash) == release.notesSha256.end())

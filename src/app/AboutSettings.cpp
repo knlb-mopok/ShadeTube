@@ -225,7 +225,7 @@ void startCheck(bool manual) {
     if (s.phase == Phase::Checking || s.phase == Phase::Downloading) return;
     s.phase = Phase::Checking;
     refreshUpdateRow();
-    async(Priority::Low, life().ref(), [] { return updater::check(updater::currentVersion()); },
+    async(Priority::Low, life().ref(), [] { return updater::check(updater::currentMyWaveVersion()); },
           [manual](Result<updater::CheckResult> r) {
               auto& s = state();
               auto& st = Settings::get();
@@ -247,7 +247,7 @@ void startCheck(bool manual) {
               case updater::CheckStatus::UpToDate:
                   s.phase = Phase::UpToDate;
                   s.release = std::move(r->release);
-                  if (manual) toast(i18n::format(tr(L"ShadeTube güncel ({})"), {toWide(updater::currentVersion())}));
+                  if (manual) toast(i18n::format(tr(L"ShadeTube güncel ({})"), {toWide(updater::currentMyWaveVersion())}));
                   break;
               case updater::CheckStatus::Available:
                   s.phase = Phase::Available;
@@ -440,7 +440,7 @@ void buildUpdateRow(ui::Column* c) {
     case Phase::Checking: desc = tr(L"GitHub'da yeni sürüm aranıyor…"); break;
     case Phase::UpToDate: {
         // The running version (a dev build may be newer than the latest release).
-        const std::string current = updater::currentVersion();
+        const std::string current = updater::currentMyWaveVersion();
         title = tr(L"ShadeTube güncel");
         desc = updater::compareVersions(s.release.version, current) < 0
                    ? i18n::format(tr(L"ShadeTube {} kullanılıyor (GitHub'daki son sürüm {}). {}"), {toWide(current), version, last})
@@ -500,7 +500,7 @@ void initUpdater() {
         installer::refreshRegistration();
     });
     if (installer::hasArg(L"--updated"))
-        Dispatcher::post([] { toast(i18n::format(tr(L"ShadeTube {} sürümüne güncellendi"), {toWide(updater::currentVersion())})); });
+        Dispatcher::post([] { toast(i18n::format(tr(L"ShadeTube {} sürümüne güncellendi"), {toWide(updater::currentMyWaveVersion())})); });
     if (installer::hasArg(L"--installed")) Dispatcher::post([] { toast(tr(L"ShadeTube kuruldu. Başlat menüsünden açabilirsin.")); });
     // Quitting (or the session ending) cancels a running update download: a process whose windows are gone must never
     // swap the exe behind the user's back. The worker stops at its next read and removes its temp files.
@@ -511,16 +511,8 @@ void initUpdater() {
         ST_LOG_INFO("update", "MyWave update guard active: built-in update channel disabled");
         return;
     }
-    // Automatic check: once, ~20 s after startup (off the startup path), at most once a day.
-    ctx().housekeepingHooks.push_back([] {
-        auto& s = state();
-        if (s.autoCheckDone || steadyMs() - s.startedAt < 20000) return;
-        s.autoCheckDone = true;
-        const auto& st = Settings::get();
-        const int64_t now = nowUnix();
-        if (!st.updateCheck || (st.lastUpdateCheck > 0 && now >= st.lastUpdateCheck && now - st.lastUpdateCheck < 86400)) return;
-        startCheck(false);
-    });
+    // MyWave 0.3.2: manual checks only while testing the fork release channel.
+
 }
 
 void buildAboutSection(ui::Column* c, const std::function<void()>& rebuild) {
@@ -529,11 +521,6 @@ void buildAboutSection(ui::Column* c, const std::function<void()>& rebuild) {
     c->add<SettingRow>(L"ShadeTube " + toWide(version) + L" | MyWave " + toWide(updater::currentMyWaveVersion()),
                        tr(L"Direct2D + DirectWrite ile yazılmış yerel Windows uygulaması. Katalog: MusicBrainz, Cover Art Archive, "
                           L"ListenBrainz ve Wikimedia Commons (açık veri). Ses: YouTube (YoutubeExplode C++). Sözler: LRCLIB."));
-    if (updater::selfUpdateEnabled()) {
-        settingsToggle(c, tr(L"Güncellemeleri otomatik denetle"),
-                       tr(L"Açılışta, günde en fazla bir kez GitHub'daki yeni sürümlere bakılır. Yalnızca sürüm bilgisi istenir."),
-                       Settings::get().updateCheck, [](bool v) { Settings::get().updateCheck = v; });
-    }
     buildUpdateRow(c->add<UpdateSlot>());   // refreshed in place by refreshUpdateRow()
     buildInstallRow(c);
 }

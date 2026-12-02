@@ -12,7 +12,7 @@ foreach(asset ${ST_ASSETS})
     list(APPEND ST_ASSET_FILES ${ASSET_DIR}/${asset})
 endforeach()
 # Independent MyWave release number; keep the upstream ProductVersion for setup compatibility.
-set(ST_MYWAVE_VERSION "0.3.1")
+set(ST_MYWAVE_VERSION "0.3.2")
 # Version resource: Windows shows FileDescription as the app name (media flyout / lock screen / Task Manager).
 string(APPEND RC_CONTENT
     "1 VERSIONINFO\n"

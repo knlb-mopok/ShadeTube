@@ -73,7 +73,7 @@ std::string myWaveChannelUrl();
 std::string myWaveReleaseVersion(std::string_view tag);
 // Only the exact fork package URL/name with a valid GitHub SHA-256 digest.
 const Asset* pickMyWaveAsset(const Release& r);
-bool selfUpdateEnabled() noexcept;   // fail closed until end-to-end release verification
+bool selfUpdateEnabled() noexcept;   // enabled only with explicit sandbox test opt-in (protocol tests excepted)
 std::string updateUrl();   // empty until enabled; environment override only in protocol tests
 std::string userAgent();   // "ShadeTube/<ver> (+https://github.com/shadesofdeath/ShadeTube)"
 

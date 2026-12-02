@@ -18,6 +18,8 @@ template<class F> bool blocked(F action) {
 int main() {
     // A test-only URL override must not enable the production updater.
     SetEnvironmentVariableW(L"SHADETUBE_UPDATE_URL", L"http://127.0.0.1:1/releases/latest");
+    SetEnvironmentVariableW(L"SHADETUBE_MYWAVE_UPDATE_TEST", nullptr);
+    SetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", nullptr);
     const bool disabled = !up::selfUpdateEnabled() && up::updateUrl().empty();
     const bool checkBlocked = blocked([] { (void)up::check("0.12.0"); });
     YoutubeExplode::CancellationTokenSource cancel;
@@ -27,6 +29,18 @@ int main() {
     });
     std::printf("production policy: %s; check: %s; install: %s\n",
                 disabled ? "PASS" : "FAIL", checkBlocked ? "PASS" : "FAIL", installBlocked ? "PASS" : "FAIL");
+    SetEnvironmentVariableW(L"SHADETUBE_MYWAVE_UPDATE_TEST", L"1");
+    const bool flagOnlyBlocked = !up::selfUpdateEnabled();
+    // No IO or HTTP: only exercise the opt-in and rejection paths.
+    SetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", L"mywave-test-profile");
+    const bool sandboxEnabled = up::selfUpdateEnabled() && up::updateUrl() == up::myWaveChannelUrl();
+    const bool wrongTargetBlocked = blocked([&] { up::downloadAndInstall({}, {}, {}, cancel.token()); });
+    SetEnvironmentVariableW(L"SHADETUBE_MYWAVE_UPDATE_TEST", L"0");
+    const bool optOutBlocked = !up::selfUpdateEnabled();
+    SetEnvironmentVariableW(L"SHADETUBE_MYWAVE_UPDATE_TEST", nullptr);
+    SetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", nullptr);
+    const bool optIn = flagOnlyBlocked && sandboxEnabled && wrongTargetBlocked && optOutBlocked;
+    std::printf("sandbox opt-in and target guard: %s\n", optIn ? "PASS" : "FAIL");
     const bool tags = up::myWaveReleaseVersion("mywave-v0.3.1") == "0.3.1" &&
         up::myWaveReleaseVersion("v0.12.0").empty() && up::myWaveReleaseVersion("mywave-v0.03.1").empty() &&
         up::myWaveReleaseVersion("mywave-v0.3.1-beta").empty() && up::myWaveReleaseVersion("mywave-v../1").empty();
@@ -43,10 +57,10 @@ int main() {
     r.assets.front() = valid; r.assets.front().name = "ShadeTube-0.3.1-win64.zip"; channel = channel && !up::pickAsset(r);
     r.assets.front() = valid; r.tag = "v0.3.1"; channel = channel && !up::pickAsset(r);
     const std::filesystem::path exe(ST_MYWAVE_EXE);
-    bool marker = up::fileMyWaveVersion(exe) == "0.3.1";
-    try { up::verifyMyWaveExe(exe, "0.3.1"); } catch (...) { marker = false; }
-    marker = marker && blocked([&] { up::verifyMyWaveExe(exe, "0.3.2"); });
+    bool marker = up::fileMyWaveVersion(exe) == "0.3.2";
+    try { up::verifyMyWaveExe(exe, "0.3.2"); } catch (...) { marker = false; }
+    marker = marker && blocked([&] { up::verifyMyWaveExe(exe, "0.3.3"); });
     std::printf("fork tags: %s; asset policy: %s; executable marker: %s\n",
                 tags ? "PASS" : "FAIL", channel ? "PASS" : "FAIL", marker ? "PASS" : "FAIL");
-    return disabled && checkBlocked && installBlocked && tags && channel && marker ? 0 : 1;
+    return disabled && checkBlocked && installBlocked && tags && channel && marker && optIn ? 0 : 1;
 }
