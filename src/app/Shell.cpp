@@ -11,6 +11,7 @@
 #include "app/NowPlaying.h"
 #include "app/PlaylistTransfer.h"
 #include "app/RuleListsPage.h"
+#include "app/Radio.h"
 #include "app/PodcastUi.h"
 #include "app/SmartShuffle.h"
 #include "app/Social.h"
@@ -511,6 +512,7 @@ Sidebar::Sidebar() {
     home_ = nav(tr(L"Ana Sayfa"), "home");
     search_ = nav(tr(L"Ara"), "search");
     library_ = nav(tr(L"Kitaplık"), "library");
+    wave_ = nav(tr(L"Benim dalgam"), "sparkle");
     group_ = navBox_->add<NavGroup>(*this);
     downloads_ = nav(tr(L"İndirilenler"), "download");
     local_ = nav(tr(L"Yerel dosyalar"), "music-note");
@@ -532,6 +534,7 @@ Sidebar::Sidebar() {
     home_->onClick = [] { ctx().router->navigate({RouteKind::Home}); };
     search_->onClick = [] { ctx().router->navigate({RouteKind::Search}); };
     library_->onClick = [] { ctx().router->navigate({RouteKind::Library}); };
+    wave_->onClick = [] { startMyWave(); };
     downloads_->onClick = [] { ctx().router->navigate({RouteKind::Downloads}); };
     local_->onClick = [] {   // (the page names its view in the route: on it, a click scrolls it to the top)
         auto* r = ctx().router;
@@ -706,7 +709,7 @@ void Sidebar::setRailProgress(float progress) {
 }
 
 std::vector<Button*> Sidebar::navButtons() const {
-    return {home_, search_, library_, downloads_, local_, radio_, podcasts_, releases_, stats_, settings_};
+    return {home_, search_, library_, wave_, downloads_, local_, radio_, podcasts_, releases_, stats_, settings_};
 }
 
 std::vector<Button*> Sidebar::groupButtons() const {
@@ -747,7 +750,7 @@ void Sidebar::setMoreOpen(bool open) {
 
 float Sidebar::navContentHeight(float rowH, float gap, float groupH, float open) const {
     const float step = rowH + gap;
-    float h = 3 * step + groupH;
+    float h = 4 * step + groupH;
     // The current page keeps its row while the others unroll / roll up.
     const Button* pinned = pinnedButton();
     for (Button* b : groupButtons()) h += (b == pinned ? 1.f : open) * step;
@@ -760,7 +763,7 @@ void Sidebar::layoutNav(float rowH, float gap, float groupH) {
     const float open = moreAnim_.value();
     const float step = rowH + gap;
     float y = 0;
-    for (Button* b : {home_, search_, library_}) {
+    for (Button* b : {home_, search_, library_, wave_}) {
         b->setRect({x, y, w, rowH});
         y += step;
     }
@@ -807,6 +810,7 @@ void Sidebar::syncActive() {
     home_->setActive(cur.kind == RouteKind::Home);
     search_->setActive(cur.kind == RouteKind::Search);
     library_->setActive(cur.kind == RouteKind::Library);
+    wave_->setActive(ctx().player && ctx().player->context().uri == "mywave");
     downloads_->setActive(cur.kind == RouteKind::Downloads);
     local_->setActive(cur.kind == RouteKind::LocalFiles);
     radio_->setActive(cur.kind == RouteKind::Radio);

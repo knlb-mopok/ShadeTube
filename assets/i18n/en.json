@@ -1,4 +1,11 @@
 {
+  "Benim dalgam": "My Wave",
+  "Dalga hazırlanıyor…": "My Wave: finding music…",
+  "Dalga için önce bir şarkı dinle veya beğen.": "Play or like a song first to start My Wave.",
+  "Dalga için karıştırmayı ve tekrarı kapat.": "Turn off shuffle and repeat to start My Wave.",
+  "Dalga için yeni şarkı bulunamadı.": "My Wave: no new tracks found.",
+  "Dalga için ortak oturumu kapat.": "Leave the listening party before starting My Wave.",
+  "Dalga hazır": "My Wave started",
   "{} MB": "{} MB",
   "İndirildi. Doğrulanıyor ve kuruluyor…": "Downloaded. Verifying and installing…",
   "%{} · {} / {}. Bitince ShadeTube kapanıp yeni sürümle açılır; çalma sırası korunur.": "{}% · {} / {}. When it's done, ShadeTube restarts on the new version and keeps your queue.",

@@ -1,4 +1,11 @@
 {
+  "Benim dalgam": "Моя волна",
+  "Dalga hazırlanıyor…": "Моя волна: подбираем музыку…",
+  "Dalga için önce bir şarkı dinle veya beğen.": "Для Моей волны сначала послушай или лайкни трек.",
+  "Dalga için karıştırmayı ve tekrarı kapat.": "Для Моей волны отключи перемешивание и повтор.",
+  "Dalga için yeni şarkı bulunamadı.": "Моя волна: новых треков не найдено.",
+  "Dalga için ortak oturumu kapat.": "Для Моей волны сначала выйди из совместного прослушивания.",
+  "Dalga hazır": "Моя волна запущена",
   "{} MB": "{} МБ",
   "İndirildi. Doğrulanıyor ve kuruluyor…": "Скачано. Проверка и установка…",
   "%{} · {} / {}. Bitince ShadeTube kapanıp yeni sürümle açılır; çalma sırası korunur.": "{}% · {} / {}. Затем ShadeTube закроется и откроется уже в новой версии; очередь сохранится.",

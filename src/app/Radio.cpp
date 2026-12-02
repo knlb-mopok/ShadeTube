@@ -5,6 +5,9 @@
 #include "app/AppContext.h"
 #include "app/Blacklist.h"
 #include "app/Source.h"
+#include "app/ListenStats.h"
+#include "app/SmartLists.h"
+#include "app/Together.h"
 #include "catalog/TrackKind.h"
 #include "core/I18n.h"
 #include "core/Log.h"
@@ -14,6 +17,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <random>
+#include <unordered_map>
 #include <string_view>
 #include <unordered_set>
 
@@ -207,6 +212,238 @@ Endless& endless() {
     return e;
 }
 
+// Personal radio uses its own queue context and lifetime; ordinary radio and endless playback are unchanged.
+constexpr char kWaveContext[] = "mywave";
+struct WaveState {
+    Lifetime life;
+    uint64_t generation = 0;
+    bool starting = false;
+    bool pending = false;
+    bool enabled = false;
+    std::vector<Track> liked;
+    std::unordered_set<std::string> tried;
+};
+WaveState& wave() { static WaveState state; return state; }
+
+void cancelWave() {
+    auto& w = wave();
+    w.life.renew();
+    w.starting = w.pending = w.enabled = false;
+    w.liked.clear();
+    w.tried.clear();
+}
+
+bool waveTrack(const Track& t) {
+    return isTrackSeed(t) && !t.name.empty() && !blacklist::isBlocked(t);
+}
+
+// Called on the UI thread: history and blacklist are not accessed by the worker.
+struct WaveTaste {
+    std::vector<Track> familiar;
+    std::vector<Track> seeds;
+    std::unordered_set<std::wstring> known;
+    std::unordered_set<std::wstring> avoided;
+};
+WaveTaste waveTaste() {
+    struct Rated { Track track; double score = 0; int streams = 0; int skips = 0; bool liked = false; };
+    std::unordered_map<std::wstring, Rated> ratings;
+    const auto& stats = listenStats();
+    const auto& plays = stats.plays();
+    const auto& tracks = stats.tracks();
+    const size_t begin = plays.size() > 10000 ? plays.size() - 10000 : 0;
+    // Aggregate first, convert each distinct track only once.
+    struct Counts { double score = 0; int streams = 0; int skips = 0; };
+    std::unordered_map<uint32_t, Counts> counts;
+    for (size_t i = begin; i < plays.size(); ++i) {
+        const auto& play = plays[i];
+        if (play.track >= tracks.size()) continue;
+        auto& c = counts[play.track];
+        const double recent = 0.5 + 0.5 * static_cast<double>(i - begin + 1) / std::max<size_t>(1, plays.size() - begin);
+        if (listen::counts(play.listenedMs, tracks[play.track].durationMs)) { ++c.streams; c.score += recent; }
+        else if (!play.imported && play.listenedMs < 15000) { ++c.skips; c.score -= recent; }
+    }
+    WaveTaste taste;
+    for (const auto& [index, c] : counts) {
+        auto t = ListenStats::toCatalog(tracks[index]);
+        const auto key = smart::songKey(t);
+        if (key.empty()) continue;
+        taste.known.insert(key);
+        if (!waveTrack(t)) continue;
+        auto& r = ratings[key];
+        r.track = std::move(t);
+        r.score += c.score;
+        r.streams += c.streams;
+        r.skips += c.skips;
+        r.liked = ctx().library.isLiked(r.track.id);
+    }
+    const auto& liked = source::loggedIn() ? wave().liked : ctx().library.liked();
+    for (const auto& t : liked) {
+        if (!waveTrack(t)) continue;
+        const auto key = smart::songKey(t);
+        if (key.empty()) continue;
+        taste.known.insert(key);
+        auto& r = ratings[key];
+        r.track = t;
+        r.liked = true;
+    }
+    // The playing song is a fallback for a new profile, not a positive listening event.
+    std::vector<Rated> ranked;
+    for (auto& [key, r] : ratings) {
+        if (r.skips > r.streams && !r.liked) { taste.avoided.insert(key); continue; }
+        if (!r.liked && r.streams == 0) continue;
+        r.score = std::min(12.0, r.score) + (r.liked ? 5.0 : 0.0);
+        ranked.push_back(std::move(r));
+    }
+    // Random tie-breaking gives equally liked songs a chance on each refill.
+    std::mt19937 rng(std::random_device{}());
+    std::shuffle(ranked.begin(), ranked.end(), rng);
+    std::stable_sort(ranked.begin(), ranked.end(), [](const Rated& a, const Rated& b) { return a.score > b.score; });
+    for (const auto& r : ranked) {
+        if (taste.familiar.size() < 150) taste.familiar.push_back(r.track);
+        taste.seeds.push_back(r.track);
+    }
+    return taste;
+}
+
+struct WaveFetch { std::vector<Track> similar, explore; bool throttled = false; };
+
+// Worker: use the same radio providers as the built-in radio, with a small request budget.
+WaveFetch fetchWave(spotify::Api* api, const std::vector<std::string>& seeds, const Lifetime::Ref& guard) {
+    WaveFetch result;
+    for (size_t i = 0; i < seeds.size() && !guard.expired(); ++i) {
+        auto fetched = fetchRadio(api, {seeds[i]}, guard);
+        if (fetched.failed) {
+            ST_LOG_WARN("mywave", "seed failed: {}", fetched.error);
+            if (fetched.status == 429) { result.throttled = true; break; }
+            continue;
+        }
+        auto& dest = (i == 2) ? result.explore : result.similar;
+        for (auto& t : fetched.tracks) dest.push_back(std::move(t));
+    }
+    return result;
+}
+
+std::vector<Track> waveMix(WaveTaste taste, WaveFetch fetched, const std::vector<Track>& exclude) {
+    std::unordered_set<std::wstring> used;
+    std::unordered_set<std::string> ids;
+    for (const auto& t : exclude) { used.insert(smart::songKey(t)); ids.insert(t.id); }
+    std::vector<Track> familiar, similar, explore;
+    auto add = [&](std::vector<Track>& pool, Track t) {
+        if (!waveTrack(t)) return;
+        const auto key = smart::songKey(t);
+        if (key.empty() || taste.avoided.contains(key) || used.contains(key) || ids.contains(t.id)) return;
+        used.insert(key); ids.insert(t.id);
+        pool.push_back(std::move(t));
+    };
+    for (auto& t : taste.familiar) add(familiar, std::move(t));
+    // Reserve the exploratory pool first; a song that appears in both pools is still only used once.
+    for (auto& t : fetched.explore) if (!taste.known.contains(smart::songKey(t))) add(explore, std::move(t));
+    for (auto& t : fetched.similar) if (!taste.known.contains(smart::songKey(t))) add(similar, std::move(t));
+    std::mt19937 rng(std::random_device{}());
+    std::shuffle(similar.begin(), similar.end(), rng);
+    std::shuffle(explore.begin(), explore.end(), rng);
+    std::vector<Track> out;
+    // Target per 20 songs: 7 familiar, 12 similar new, 1 from a more diverse seed. Fall back if a pool is empty.
+    for (int i = 0; i < 20; ++i) {
+        auto* pool = i == 19 ? &explore : (i % 3 == 0 ? &familiar : &similar);
+        if (pool->empty()) pool = !similar.empty() ? &similar : !familiar.empty() ? &familiar : &explore;
+        if (pool->empty()) break;
+        // Avoid consecutive songs by the same first artist where possible.
+        const auto artist = [](const Track& t) { return t.artists.empty() ? std::string{} : t.artists[0].name; };
+        auto at = pool->begin();
+        if (!out.empty()) {
+            const auto last = artist(out.back());
+            auto different = std::find_if(pool->begin(), pool->end(), [&](const Track& t) { return artist(t) != last; });
+            if (different != pool->end()) at = different;
+        }
+        out.push_back(std::move(*at));
+        pool->erase(at);
+    }
+    return out;
+}
+
+void requestWave(bool initial, int attempt = 0) {
+    auto& w = wave();
+    auto* p = ctx().player;
+    if (!p || w.pending || p->queueGeneration() != w.generation || !radioAvailable()) return;
+    if (p->repeat() != RepeatMode::Off || p->shuffle() || together::active()) {
+        w.starting = false;
+        return;
+    }
+    auto taste = waveTaste();
+    std::vector<std::string> seeds;
+    std::unordered_set<std::string> artists;
+    auto consider = [&](const Track& t, bool diverse) {
+        if (seeds.size() >= 3 || !waveTrack(t) || w.tried.contains(t.id) || taste.avoided.contains(smart::songKey(t))) return;
+        if (!source::activeApi() && !isYtmSeed(t.id)) return;
+        const std::string artist = t.artists.empty() ? "" : t.artists[0].name;
+        if (diverse && !artist.empty() && artists.contains(artist)) return;
+        artists.insert(artist);
+        w.tried.insert(t.id);
+        seeds.push_back(t.id);
+    };
+    // Two strong seeds; the third comes from a different, less dominant artist when available.
+    for (const auto& t : taste.seeds) { if (seeds.size() >= 2) break; consider(t, true); }
+    for (auto it = taste.seeds.rbegin(); it != taste.seeds.rend() && seeds.size() < 3; ++it) consider(*it, true);
+    if (seeds.empty() && p->current()) consider(*p->current(), false);
+    for (const auto& t : p->items()) { if (seeds.size() >= 3) break; consider(t, true); }
+    // A single-artist library still supports more than one seed.
+    for (const auto& t : taste.seeds) { if (seeds.size() >= 3) break; consider(t, false); }
+    if (seeds.empty() && !initial) {
+        w.enabled = false;
+        toast(tr(L"Dalga için yeni şarkı bulunamadı."));
+        return;
+    }
+    if (seeds.empty() && taste.familiar.empty()) {
+        w.starting = false;
+        toast(tr(L"Dalga için önce bir şarkı dinle veya beğen."), true);
+        return;
+    }
+    w.pending = true;
+    const auto gen = w.generation;
+    auto* api = source::activeApi();
+    async(Priority::Normal, w.life.ref(),
+          [api, seeds = std::move(seeds), guard = w.life.ref()] { return fetchWave(api, seeds, guard); },
+          [initial, gen, attempt, taste = std::move(taste)](Result<WaveFetch> r) mutable {
+              auto& state = wave();
+              state.pending = false;
+              auto* pl = ctx().player;
+              if (!pl || pl->queueGeneration() != gen || !radioAvailable() || pl->repeat() != RepeatMode::Off || pl->shuffle() || together::active()) {
+                  state.starting = false;
+                  return;
+              }
+              // Recheck the blocklist on the UI thread and exclude every song already in this wave.
+              const bool throttled = r && r->throttled;
+              const std::vector<Track> empty;
+              auto batch = waveMix(std::move(taste), r ? std::move(*r) : WaveFetch{}, initial ? empty : pl->items());
+              if (batch.empty()) {
+                  if (!throttled && attempt < 2) { requestWave(initial, attempt + 1); return; }
+                  state.starting = state.enabled = false;
+                  toast(tr(L"Dalga için yeni şarkı bulunamadı."), true);
+                  return;
+              }
+              if (initial) {
+                  state.starting = false;
+                  pl->playContext(std::move(batch), 0, {kWaveContext, tr(L"Benim dalgam")});
+                  state.generation = pl->queueGeneration();
+                  state.enabled = pl->context().uri == kWaveContext;
+                  if (state.enabled) toast(tr(L"Dalga hazır"));
+                  if (throttled) state.enabled = false;
+              } else if (state.enabled && pl->context().uri == kWaveContext) {
+                  pl->extend(batch);
+                  if (throttled) state.enabled = false;
+              }
+          });
+}
+
+void waveCheck(bool fromPlayer) {
+    auto* p = ctx().player;
+    auto& w = wave();
+    if (!p || !w.enabled || w.pending || p->queueGeneration() != w.generation || p->remainingPlayable(5) > 4) return;
+    if (!fromPlayer && p->status() == player::Status::Idle) return;
+    requestWave(false);
+}
+
 } // namespace
 
 std::string radioSeed(const std::string& id) {
@@ -237,6 +474,7 @@ void startRadio(const std::string& seedUri, const std::wstring& seedName) {
         toast(tr(L"Radyo için Spotify bağlantısı gerekir"), true);
         return;
     }
+    if (wave().starting) cancelWave();
     RadioRequest req;
     req.seed = seed;
     req.name = seedName.empty() ? std::wstring(isYtmSeed(seed) ? L"YouTube Music" : L"Spotify") : seedName;
@@ -249,8 +487,41 @@ void startRadio(const std::string& seedUri, const std::wstring& seedName) {
     runRadio(std::move(req), {seed}, true);
 }
 
+void startMyWave() {
+    auto* p = ctx().player;
+    if (!p || !radioAvailable()) { toast(tr(L"Radyo için Spotify bağlantısı gerekir"), true); return; }
+    if (together::active()) { toast(tr(L"Dalga için ortak oturumu kapat."), true); return; }
+    if (p->repeat() != RepeatMode::Off || p->shuffle()) { toast(tr(L"Dalga için karıştırmayı ve tekrarı kapat."), true); return; }
+    cancelWave();
+    g_radioLife.renew();
+    auto& w = wave();
+    w.starting = true;
+    w.generation = p->queueGeneration();
+    toast(tr(L"Dalga hazırlanıyor…"));
+    auto* api = source::activeApi();
+    if (!api) {
+        w.liked = ctx().library.liked();
+        requestWave(true);
+        return;
+    }
+    w.pending = true;
+    const auto gen = w.generation;
+    async(Priority::High, w.life.ref(), [api] {
+        return api->playlistTracks(spotify::Api::kLikedSongsUri, 0, 100).items;
+    }, [gen](Result<std::vector<Track>> r) {
+        auto& state = wave();
+        state.pending = false;
+        auto* pl = ctx().player;
+        if (!pl || pl->queueGeneration() != gen || !radioAvailable()) { state.starting = false; return; }
+        if (r) state.liked = std::move(*r);
+        else ST_LOG_WARN("mywave", "liked songs: {}", r.errorMessage());
+        requestWave(true);
+    });
+}
+
 void endlessCheck(bool fromPlayer) {
     auto* p = ctx().player;
+    if (p && p->context().uri == kWaveContext) { waveCheck(fromPlayer); return; }
     if (!p || !Settings::get().endlessPlayback || !radioAvailable()) return;
     if (p->repeat() != RepeatMode::Off || !p->current()) return;
     if (p->isLive()) return;   // internet radio: songs are never appended to a list of stations
@@ -335,10 +606,16 @@ void initPlaybackFeatures() {
         if (auto* w = ctx().window) w->invalidate();
         endlessCheck();
     });
+    ctx().accountLeaveHooks.push_back([] { cancelWave(); });
+    // Prefetch earlier than the ordinary radio hook to avoid a gap while fetching three seeds.
+    ctx().trackChangedHooks.push_back([](const Track&) {
+        if (ctx().player && ctx().player->context().uri == kWaveContext) waveCheck(false);
+    });
     // App exit (App::persist runs before the player and the Spotify session are destroyed): radio / endless work that
     // is still queued is skipped and a fetch between two requests stops before touching the Api again.
     ctx().persistHooks.push_back([] {
         g_radioLife.renew();
+        cancelWave();
         endless().life.renew();
         endless().inFlight = false;
     });

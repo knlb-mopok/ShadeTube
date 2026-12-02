@@ -28,4 +28,7 @@ std::string radioSeed(const std::string& id);
 // player's own queue-low hook (fromPlayer) may resume a queue that has already ended.
 void endlessCheck(bool fromPlayer = false);
 
+// Start a personal queue using the active account's listening history and likes.
+void startMyWave();
+
 } // namespace st::app
