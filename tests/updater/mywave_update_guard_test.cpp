@@ -27,5 +27,26 @@ int main() {
     });
     std::printf("production policy: %s; check: %s; install: %s\n",
                 disabled ? "PASS" : "FAIL", checkBlocked ? "PASS" : "FAIL", installBlocked ? "PASS" : "FAIL");
-    return disabled && checkBlocked && installBlocked ? 0 : 1;
+    const bool tags = up::myWaveReleaseVersion("mywave-v0.3.1") == "0.3.1" &&
+        up::myWaveReleaseVersion("v0.12.0").empty() && up::myWaveReleaseVersion("mywave-v0.03.1").empty() &&
+        up::myWaveReleaseVersion("mywave-v0.3.1-beta").empty() && up::myWaveReleaseVersion("mywave-v../1").empty();
+    up::Release r;
+    r.tag = "mywave-v0.3.1"; r.version = "0.3.1";
+    r.assets.push_back({"ShadeTube-MyWave-0.3.1-win64.zip",
+        "https://github.com/knlb-mopok/ShadeTube/releases/download/mywave-v0.3.1/ShadeTube-MyWave-0.3.1-win64.zip",
+        123, std::string(64, 'a')});
+    bool channel = up::myWaveChannelUrl() == "https://api.github.com/repos/knlb-mopok/ShadeTube/releases/latest" &&
+        up::pickAsset(r) == &r.assets.front();
+    const auto valid = r.assets.front();
+    r.assets.front().sha256.clear(); channel = channel && !up::pickAsset(r);
+    r.assets.front() = valid; r.assets.front().url = "https://example.org/other.zip"; channel = channel && !up::pickAsset(r);
+    r.assets.front() = valid; r.assets.front().name = "ShadeTube-0.3.1-win64.zip"; channel = channel && !up::pickAsset(r);
+    r.assets.front() = valid; r.tag = "v0.3.1"; channel = channel && !up::pickAsset(r);
+    const std::filesystem::path exe(ST_MYWAVE_EXE);
+    bool marker = up::fileMyWaveVersion(exe) == "0.3.1";
+    try { up::verifyMyWaveExe(exe, "0.3.1"); } catch (...) { marker = false; }
+    marker = marker && blocked([&] { up::verifyMyWaveExe(exe, "0.3.2"); });
+    std::printf("fork tags: %s; asset policy: %s; executable marker: %s\n",
+                tags ? "PASS" : "FAIL", channel ? "PASS" : "FAIL", marker ? "PASS" : "FAIL");
+    return disabled && checkBlocked && installBlocked && tags && channel && marker ? 0 : 1;
 }

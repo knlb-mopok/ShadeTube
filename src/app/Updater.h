@@ -47,6 +47,9 @@ std::filesystem::path currentExe();   // the running exe (GetModuleFileNameW)
 // ProductVersion of the running exe ("0.3.0"). SHADETUBE_VERSION_OVERRIDE replaces it: tests only, to pretend an
 // older build against a mock release.
 const std::string& currentVersion();
+// Independent fork release version stored in the executable resource. Empty for upstream binaries.
+std::string fileMyWaveVersion(const std::filesystem::path& exe);
+const std::string& currentMyWaveVersion();
 
 // ---- Releases ---------------------------------------------------------------------------------------
 struct Asset {
@@ -65,8 +68,13 @@ Release parseRelease(std::string_view json);   // throws on malformed JSON / a m
 // "installer": ShadeTube-<ver>-setup.exe), an arm64 build or a checksum file. nullptr when there is none.
 const Asset* pickAsset(const Release& r);
 std::vector<std::string> findSha256(std::string_view text);   // 64-hex tokens on lines that mention sha256
-bool selfUpdateEnabled() noexcept;   // MyWave: fail closed until a trusted fork release channel exists
-std::string updateUrl();   // empty in MyWave; SHADETUBE_UPDATE_URL / upstream URL only in protocol tests
+std::string myWaveChannelUrl();
+// A strict stable tag mywave-vX.Y.Z, or empty for any non-MyWave/invalid tag.
+std::string myWaveReleaseVersion(std::string_view tag);
+// Only the exact fork package URL/name with a valid GitHub SHA-256 digest.
+const Asset* pickMyWaveAsset(const Release& r);
+bool selfUpdateEnabled() noexcept;   // fail closed until end-to-end release verification
+std::string updateUrl();   // empty until enabled; environment override only in protocol tests
 std::string userAgent();   // "ShadeTube/<ver> (+https://github.com/shadesofdeath/ShadeTube)"
 
 enum class CheckStatus { UpToDate, Available, NoReleases };
@@ -95,6 +103,7 @@ std::string inflate(std::string_view compressed, size_t expectedSize);
 void extractZipEntry(const std::filesystem::path& zip, std::string_view fileName, const std::filesystem::path& out);
 // PE32+ x64 GUI executable whose VERSIONINFO says ProductName "ShadeTube" and ProductVersion == expectedVersion.
 void verifyExe(const std::filesystem::path& exe, std::string_view expectedVersion);
+void verifyMyWaveExe(const std::filesystem::path& exe, std::string_view expectedMyWaveVersion);
 // target -> the first free <dir>\ShadeTube.old.exe / ShadeTube.old-<n>.exe (recorded as a leftover first), then
 // replacement -> target. Works while `target` is running; never deletes or overwrites an existing file. On failure the
 // original is restored and std::runtime_error is thrown. Returns where the previous exe was parked.

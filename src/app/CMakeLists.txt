@@ -11,6 +11,8 @@ foreach(asset ${ST_ASSETS})
     string(APPEND RC_CONTENT "\"${asset}\" RCDATA \"${ASSET_DIR}/${asset}\"\n")
     list(APPEND ST_ASSET_FILES ${ASSET_DIR}/${asset})
 endforeach()
+# Independent MyWave release number; keep the upstream ProductVersion for setup compatibility.
+set(ST_MYWAVE_VERSION "0.3.1")
 # Version resource: Windows shows FileDescription as the app name (media flyout / lock screen / Task Manager).
 string(APPEND RC_CONTENT
     "1 VERSIONINFO\n"
@@ -25,6 +27,7 @@ string(APPEND RC_CONTENT
     "      VALUE \"OriginalFilename\", \"ShadeTube.exe\"\n"
     "      VALUE \"FileVersion\", \"${PROJECT_VERSION}\"\n"
     "      VALUE \"ProductVersion\", \"${PROJECT_VERSION}\"\n"
+    "      VALUE \"MyWaveVersion\", \"${ST_MYWAVE_VERSION}\"\n"
     "    END\n  END\n"
     "  BLOCK \"VarFileInfo\"\n  BEGIN\n    VALUE \"Translation\", 0x409, 1200\n  END\nEND\n")
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/resources.rc CONTENT "${RC_CONTENT}")

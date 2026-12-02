@@ -13,6 +13,7 @@
 #include "ui/Popups.h"
 #include "ui/Window.h"
 
+#include <windows.h>
 #include <cstdio>
 #include <memory>
 
@@ -465,6 +466,8 @@ void buildUpdateRow(ui::Column* c) {
 // The installed copy (ShadeTubeSetup.exe put it there): where it is and "Uygulamayı kaldır". A portable copy without an
 // installed one shows nothing here (installing is the setup's job).
 void buildInstallRow(ui::Column* c) {
+    // A sandbox uses a different profile; never offer to uninstall the real application from it.
+    if (GetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", nullptr, 0) > 0) return;
     const auto installed = installer::installedExe();
     if (!installed) return;
     if (installer::runningInstalled()) {
@@ -523,7 +526,7 @@ void initUpdater() {
 void buildAboutSection(ui::Column* c, const std::function<void()>& rebuild) {
     pageRebuild() = rebuild;
     const std::string version = updater::currentVersion();
-    c->add<SettingRow>(L"ShadeTube " + toWide(version) + L" | MyWave 0.3-dev",
+    c->add<SettingRow>(L"ShadeTube " + toWide(version) + L" | MyWave " + toWide(updater::currentMyWaveVersion()),
                        tr(L"Direct2D + DirectWrite ile yazılmış yerel Windows uygulaması. Katalog: MusicBrainz, Cover Art Archive, "
                           L"ListenBrainz ve Wikimedia Commons (açık veri). Ses: YouTube (YoutubeExplode C++). Sözler: LRCLIB."));
     if (updater::selfUpdateEnabled()) {

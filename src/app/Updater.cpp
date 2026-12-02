@@ -31,7 +31,11 @@ namespace fs = std::filesystem;
 
 namespace {
 
+#ifdef ST_UPDATER_PROTOCOL_TEST
 constexpr char kLatestUrl[] = "https://api.github.com/repos/shadesofdeath/ShadeTube/releases/latest";
+#endif
+constexpr char kMyWaveLatestUrl[] = "https://api.github.com/repos/knlb-mopok/ShadeTube/releases/latest";
+constexpr char kMyWaveDownloadPrefix[] = "https://github.com/knlb-mopok/ShadeTube/releases/download/";
 
 std::string lower(std::string_view s) {
     std::string out(s);
@@ -415,6 +419,12 @@ const std::string& currentVersion() {
     return version;
 }
 
+std::string fileMyWaveVersion(const fs::path& exe) { return versionString(exe, L"MyWaveVersion"); }
+const std::string& currentMyWaveVersion() {
+    static const std::string version = fileMyWaveVersion(currentExe());
+    return version;
+}
+
 // ---- Releases ---------------------------------------------------------------------------------------------
 
 std::vector<std::string> findSha256(std::string_view text) {
@@ -450,7 +460,11 @@ Release parseRelease(std::string_view json) {
     Release r;
     r.tag = str(j, "tag_name");
     if (r.tag.empty()) fail("release: tag_name missing");
+#ifdef ST_UPDATER_PROTOCOL_TEST
     r.version = normalizeVersion(r.tag);
+#else
+    r.version = myWaveReleaseVersion(r.tag);
+#endif
     r.name = str(j, "name");
     r.body = str(j, "body");
     r.htmlUrl = str(j, "html_url");
@@ -473,7 +487,42 @@ Release parseRelease(std::string_view json) {
     return r;
 }
 
+std::string myWaveChannelUrl() { return kMyWaveLatestUrl; }
+
+std::string myWaveReleaseVersion(std::string_view tag) {
+    constexpr std::string_view prefix = "mywave-v";
+    if (!tag.starts_with(prefix)) return {};
+    tag.remove_prefix(prefix.size());
+    // Accept only canonical stable three-part decimal versions, not paths or SemVer metadata.
+    int dots = 0;
+    for (char c : tag) {
+        if (c == '.') ++dots;
+        else if (c < '0' || c > '9') return {};
+    }
+    if (dots != 2 || !parseVersion(tag) || normalizeVersion(tag) != tag) return {};
+    return std::string(tag);
+}
+
+const Asset* pickMyWaveAsset(const Release& r) {
+    const std::string v = myWaveReleaseVersion(r.tag);
+    if (v.empty() || r.version != v) return nullptr;
+    const std::string name = "ShadeTube-MyWave-" + v + "-win64.zip";
+    const std::string url = std::string(kMyWaveDownloadPrefix) + r.tag + "/" + name;
+    const Asset* selected = nullptr;
+    for (const auto& a : r.assets) {
+        if (a.name != name || a.url != url || a.size <= 0 || a.size > (512ll << 20) ||
+            a.sha256.size() != 64 || !std::all_of(a.sha256.begin(), a.sha256.end(), isHex) ||
+            a.sha256 != lower(a.sha256)) continue;
+        if (selected) return nullptr; // ambiguous duplicate asset
+        selected = &a;
+    }
+    return selected;
+}
+
 const Asset* pickAsset(const Release& r) {
+#ifndef ST_UPDATER_PROTOCOL_TEST
+    return pickMyWaveAsset(r);
+#else
     const std::string exact = "shadetube-" + lower(r.version) + "-win64.zip";
     const Asset *zip = nullptr, *exe = nullptr;
     for (const auto& a : r.assets) {
@@ -489,6 +538,7 @@ const Asset* pickAsset(const Release& r) {
             exe = &a;
     }
     return zip ? zip : exe;
+#endif
 }
 
 bool selfUpdateEnabled() noexcept {
@@ -501,8 +551,12 @@ bool selfUpdateEnabled() noexcept {
 
 std::string updateUrl() {
     if (!selfUpdateEnabled()) return {};
+#ifdef ST_UPDATER_PROTOCOL_TEST
     std::string url = env(L"SHADETUBE_UPDATE_URL");
     return url.empty() ? std::string(kLatestUrl) : url;
+#else
+    return myWaveChannelUrl();
+#endif
 }
 
 std::string userAgent() { return "ShadeTube/" + currentVersion() + " (+https://github.com/shadesofdeath/ShadeTube)"; }
@@ -533,6 +587,9 @@ CheckResult check(std::string_view runningVersion) {
         ST_LOG_WARN("update", "release JSON: {}", e.what());
         fail(tr(L"Sürüm bilgisi okunamadı."));
     }
+#ifndef ST_UPDATER_PROTOCOL_TEST
+    if (!pickMyWaveAsset(result.release)) fail("MyWave: release does not match the fork package policy.");
+#endif
     result.status = compareVersions(result.release.version, runningVersion) > 0 ? CheckStatus::Available : CheckStatus::UpToDate;
     ST_LOG_INFO("update", "latest release {} (running {}): {}", result.release.version, runningVersion,
                 result.status == CheckStatus::Available ? "update available" : "up to date");
@@ -745,6 +802,14 @@ void verifyExe(const fs::path& exe, std::string_view expectedVersion) {
     }
 }
 
+void verifyMyWaveExe(const fs::path& exe, std::string_view expectedMyWaveVersion) {
+    // Keep the upstream PE/ProductName checks, but require an independent fork version marker as well.
+    verifyExe(exe, fileProductVersion(exe));
+    if (expectedMyWaveVersion.empty() || fileMyWaveVersion(exe) != expectedMyWaveVersion ||
+        myWaveReleaseVersion("mywave-v" + std::string(expectedMyWaveVersion)).empty())
+        fail("MyWave: executable release marker mismatch.");
+}
+
 // ---- Leftover record ----------------------------------------------------------------------------------------
 
 namespace {
@@ -914,7 +979,11 @@ void downloadAndInstall(const Release& release, const fs::path& target, const Pr
                 std::erase(created, downloaded);
             }
         }
+#ifdef ST_UPDATER_PROTOCOL_TEST
         verifyExe(fresh, release.version);
+#else
+        verifyMyWaveExe(fresh, release.version);
+#endif
         if (cancel.isCancellationRequested()) throw Cancelled();
         swapExe(target, fresh);
     } catch (...) {
