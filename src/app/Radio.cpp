@@ -16,6 +16,7 @@
 #include "ytmusic/YtMusic.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <random>
 #include <unordered_map>
@@ -221,6 +222,7 @@ struct WaveState {
     bool pending = false;
     bool enabled = false;
     std::vector<Track> liked;
+    std::vector<Track> recentlyOffered; // bounded, survives restarting the wave in this account
     std::unordered_set<std::string> tried;
 };
 WaveState& wave() { static WaveState state; return state; }
@@ -248,6 +250,51 @@ double wavePlayScore(int64_t listened, int64_t duration, bool imported) {
 
 std::wstring waveArtist(const Track& t) {
     return t.artists.empty() ? std::wstring{} : foldForSearch(toWide(t.artists[0].name));
+}
+
+// All credited artists count, including collaborations.
+std::vector<std::wstring> waveArtists(const Track& t) {
+    std::vector<std::wstring> out;
+    for (const auto& a : t.artists) {
+        auto key = foldForSearch(toWide(a.name));
+        if (!key.empty() && std::find(out.begin(), out.end(), key) == out.end()) out.push_back(std::move(key));
+    }
+    return out;
+}
+
+// Treat explicit speed/nightcore variants and punctuation-only differences as the same recording
+// for repetition prevention only. The original song key still drives taste and feedback.
+std::wstring waveVariant(const Track& t) {
+    auto title = foldForSearch(toWide(t.name));
+    for (const auto* suffix : {L"nightcore", L"speed up", L"sped up", L"slowed", L"slowed + reverb", L"slowed & reverb"}) {
+        for (const auto& tail : {std::wstring(L" (") + suffix + L")", std::wstring(L" - ") + suffix,
+                                std::wstring(L" [") + suffix + L"]"}) {
+            if (title.ends_with(tail) && title.size() > tail.size()) title.resize(title.size() - tail.size());
+        }
+    }
+    std::erase_if(title, [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'-' || c == L'_' ||
+                                              c == L'(' || c == L')' || c == L'[' || c == L']' || c == L'.' ||
+                                              c == L',' || c == L'\'' || c == L'’'; });
+    const auto artist = waveArtist(t);
+    return artist.empty() || title.empty() ? smart::songKey(t) : title + L'\x1f' + artist;
+}
+
+// Recent real listening, including after an app restart. Keep at most 20 distinct songs in the last two hours.
+std::vector<Track> waveRecentHistory() {
+    const auto& stats = listenStats();
+    const auto& tracks = stats.tracks();
+    const auto& plays = stats.plays();
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    std::unordered_set<std::wstring> seen;
+    std::vector<Track> recent;
+    for (auto it = plays.rbegin(); it != plays.rend() && recent.size() < 20; ++it) {
+        if (it->startedAt < now - 7200) break;
+        if (it->imported || it->track >= tracks.size()) continue;
+        auto t = ListenStats::toCatalog(tracks[it->track]);
+        if (seen.insert(waveVariant(t)).second) recent.push_back(std::move(t));
+    }
+    std::reverse(recent.begin(), recent.end());
+    return recent;
 }
 
 struct WaveTaste {
@@ -341,75 +388,75 @@ WaveFetch fetchWave(spotify::Api* api, const std::vector<std::string>& seeds, co
             if (fetched.status == 429) { result.throttled = true; break; }
             continue;
         }
-        auto& dest = (i == 2) ? result.explore : result.similar;
+        auto& dest = (seeds.size() >= 3 && i + 1 == seeds.size()) ? result.explore : result.similar;
         for (auto& t : fetched.tracks) dest.push_back(std::move(t));
     }
     return result;
 }
 
-std::vector<Track> waveMix(WaveTaste taste, WaveFetch fetched, const std::vector<Track>& exclude) {
-    std::unordered_set<std::wstring> used;
+std::vector<Track> waveMix(WaveTaste taste, WaveFetch fetched, const std::vector<Track>& exclude,
+                           const std::vector<Track>& tail) {
+    std::unordered_set<std::wstring> used, variants;
     std::unordered_set<std::string> ids;
-    for (const auto& t : exclude) { used.insert(smart::songKey(t)); ids.insert(t.id); }
+    for (const auto& t : exclude) { used.insert(smart::songKey(t)); variants.insert(waveVariant(t)); ids.insert(t.id); }
     std::vector<Track> familiar, similar, explore;
     auto add = [&](std::vector<Track>& pool, Track t) {
         if (!waveTrack(t)) return;
         const auto key = smart::songKey(t);
-        if (key.empty() || taste.avoided.contains(key) || used.contains(key) || ids.contains(t.id)) return;
-        used.insert(key); ids.insert(t.id);
+        const auto variant = waveVariant(t);
+        if (key.empty() || taste.avoided.contains(key) || used.contains(key) || variants.contains(variant) || ids.contains(t.id)) return;
+        used.insert(key); variants.insert(variant); ids.insert(t.id);
         pool.push_back(std::move(t));
     };
     for (auto& t : taste.familiar) add(familiar, std::move(t));
-    // Reserve the exploratory pool first; a song that appears in both pools is still only used once.
     for (auto& t : fetched.explore) if (!taste.known.contains(smart::songKey(t))) add(explore, std::move(t));
     for (auto& t : fetched.similar) if (!taste.known.contains(smart::songKey(t))) add(similar, std::move(t));
     std::mt19937 rng(std::random_device{}());
     std::shuffle(similar.begin(), similar.end(), rng);
     std::shuffle(explore.begin(), explore.end(), rng);
-    // Modest preference for artists with positive evidence. Leave unknown artists eligible, and keep exploration random.
-    auto affinity = [&](const Track& t) {
-        const auto it = taste.artistAffinity.find(waveArtist(t));
-        return it == taste.artistAffinity.end() ? 0.0 : it->second;
-    };
-    std::stable_partition(similar.begin(), similar.end(), [&](const Track& t) { return affinity(t) >= 4.0; });
     std::vector<Track> out;
     int familiarCount = 0, similarCount = 0, exploreCount = 0;
-    // Include the previous batch's tail when spacing artists. Do not constrain the user to one genre.
-    std::vector<std::wstring> recentArtists;
+    std::unordered_map<std::wstring, int> artistCount;
+    std::vector<std::vector<std::wstring>> recentArtists;
     const auto rememberArtist = [&](const Track& t) {
-        recentArtists.push_back(waveArtist(t));
-        if (recentArtists.size() > 2) recentArtists.erase(recentArtists.begin());
+        recentArtists.push_back(waveArtists(t));
+        if (recentArtists.size() > 4) recentArtists.erase(recentArtists.begin());
     };
-    for (size_t i = exclude.size() > 2 ? exclude.size() - 2 : 0; i < exclude.size(); ++i) rememberArtist(exclude[i]);
-    // Target per 20 songs: 7 familiar, 12 similar new, 1 from a more diverse seed. Fall back if a pool is empty.
+    for (size_t i = tail.size() > 4 ? tail.size() - 4 : 0; i < tail.size(); ++i) rememberArtist(tail[i]);
+    const auto eligible = [&](const Track& t) {
+        for (const auto& artist : waveArtists(t)) {
+            const auto found = artistCount.find(artist);
+            if (found != artistCount.end() && found->second >= 2) return false;
+            for (const auto& recent : recentArtists)
+                if (std::find(recent.begin(), recent.end(), artist) != recent.end()) return false;
+        }
+        return true;
+    };
+    // Target 5 familiar / 14 similar / 1 exploratory. Try other pools before accepting a shorter batch.
+    // Never silently relax the artist cap or the four-track spacing rule.
     for (int i = 0; i < 20; ++i) {
-        auto* pool = i == 19 ? &explore : (i % 3 == 0 ? &familiar : &similar);
-        if (pool->empty()) pool = !similar.empty() ? &similar : !familiar.empty() ? &familiar : &explore;
-        if (pool->empty()) break;
-        // Avoid the last two first artists where possible, even across refill boundaries.
-        auto at = std::find_if(pool->begin(), pool->end(), [&](const Track& t) {
-            const auto artist = waveArtist(t);
-            return artist.empty() || std::find(recentArtists.begin(), recentArtists.end(), artist) == recentArtists.end();
-        });
+        auto* preferred = i == 19 ? &explore : (i % 4 == 0 ? &familiar : &similar);
+        auto* pool = preferred;
+        auto at = std::find_if(pool->begin(), pool->end(), eligible);
         if (at == pool->end()) {
-            at = pool->begin();
-            if (!recentArtists.empty()) {
-                auto different = std::find_if(pool->begin(), pool->end(), [&](const Track& t) {
-                    return waveArtist(t) != recentArtists.back();
-                });
-                if (different != pool->end()) at = different;
+            for (auto* candidate : {&similar, &explore, &familiar}) {
+                if (candidate == preferred) continue;
+                auto found = std::find_if(candidate->begin(), candidate->end(), eligible);
+                if (found != candidate->end()) { pool = candidate; at = found; break; }
             }
         }
+        if (at == pool->end()) break;
         const char* category;
         if (pool == &familiar) { ++familiarCount; category = "familiar"; }
         else if (pool == &similar) { ++similarCount; category = "similar"; }
         else { ++exploreCount; category = "explore"; }
         ST_LOG_INFO("mywave", "selected {}: {} / {}", category, at->artistLine(), at->name);
+        for (const auto& artist : waveArtists(*at)) ++artistCount[artist];
         rememberArtist(*at);
         out.push_back(std::move(*at));
         pool->erase(at);
     }
-    ST_LOG_INFO("mywave", "batch: familiar={} similar={} explore={} avoided={} excluded={}",
+    ST_LOG_INFO("mywave", "batch: familiar={} similar={} explore={} avoided={} excluded={} diversity=2/4",
                 familiarCount, similarCount, exploreCount, taste.avoided.size(), exclude.size());
     return out;
 }
@@ -426,22 +473,27 @@ void requestWave(bool initial, int attempt = 0) {
     std::vector<std::string> seeds;
     std::unordered_set<std::wstring> artists;
     auto consider = [&](const Track& t, bool diverse) {
-        if (seeds.size() >= 3 || !waveTrack(t) || w.tried.contains(t.id) || taste.avoided.contains(smart::songKey(t))) return;
+        if (seeds.size() >= 4 || !waveTrack(t) || w.tried.contains(t.id) || taste.avoided.contains(smart::songKey(t))) return;
         if (!source::activeApi() && !isYtmSeed(t.id)) return;
-        const auto artist = waveArtist(t);
-        if (diverse && !artist.empty() && artists.contains(artist)) return;
-        artists.insert(artist);
+        const auto credits = waveArtists(t);
+        if (diverse && std::any_of(credits.begin(), credits.end(), [&](const auto& a) { return artists.contains(a); })) return;
+        artists.insert(credits.begin(), credits.end());
         w.tried.insert(t.id);
         seeds.push_back(t.id);
         ST_LOG_INFO("mywave", "seed: {} / {}", t.artistLine(), t.name);
     };
-    // Two strong seeds; the third comes from a different, less dominant artist when available.
-    for (const auto& t : taste.seeds) { if (seeds.size() >= 2) break; consider(t, true); }
-    for (auto it = taste.seeds.rbegin(); it != taste.seeds.rend() && seeds.size() < 3; ++it) consider(*it, true);
+    // One strongest seed, two rotating positive seeds and one less dominant seed when possible.
+    for (const auto& t : taste.seeds) { if (!seeds.empty()) break; consider(t, true); }
+    auto rotating = taste.seeds;
+    if (rotating.size() > 30) rotating.resize(30);
+    std::mt19937 rng(std::random_device{}());
+    std::shuffle(rotating.begin(), rotating.end(), rng);
+    for (const auto& t : rotating) { if (seeds.size() >= 3) break; consider(t, true); }
+    for (auto it = taste.seeds.rbegin(); it != taste.seeds.rend() && seeds.size() < 4; ++it) consider(*it, true);
     if (seeds.empty() && p->current()) consider(*p->current(), false);
-    for (const auto& t : p->items()) { if (seeds.size() >= 3) break; consider(t, true); }
-    // A single-artist library still supports more than one seed.
-    for (const auto& t : taste.seeds) { if (seeds.size() >= 3) break; consider(t, false); }
+    for (const auto& t : p->items()) { if (seeds.size() >= 4) break; consider(t, true); }
+    // A narrow library can still use another seed from the same artist if necessary.
+    for (const auto& t : rotating) { if (seeds.size() >= 4) break; consider(t, false); }
     if (seeds.empty() && !initial) {
         w.enabled = false;
         toast(tr(L"Dalga için yeni şarkı bulunamadı."));
@@ -469,14 +521,28 @@ void requestWave(bool initial, int attempt = 0) {
               }
               // Recheck the blocklist on the UI thread and exclude every song already in this wave.
               const bool throttled = r && r->throttled;
-              const std::vector<Track> empty;
-              auto batch = waveMix(std::move(taste), r ? std::move(*r) : WaveFetch{}, initial ? empty : pl->items());
+              auto tail = waveRecentHistory();
+              if (pl->current()) tail.push_back(*pl->current());
+              auto exclude = tail;
+              exclude.insert(exclude.end(), state.recentlyOffered.begin(), state.recentlyOffered.end());
+              if (!initial) {
+                  exclude.insert(exclude.end(), pl->items().begin(), pl->items().end());
+                  tail.clear();
+                  const auto& order = pl->order();
+                  const auto& items = pl->items();
+                  for (size_t i = order.size() > 4 ? order.size() - 4 : 0; i < order.size(); ++i)
+                      if (order[i] >= 0 && static_cast<size_t>(order[i]) < items.size()) tail.push_back(items[order[i]]);
+              }
+              auto batch = waveMix(std::move(taste), r ? std::move(*r) : WaveFetch{}, exclude, tail);
               if (batch.empty()) {
                   if (!throttled && attempt < 2) { requestWave(initial, attempt + 1); return; }
                   state.starting = state.enabled = false;
                   toast(tr(L"Dalga için yeni şarkı bulunamadı."), true);
                   return;
               }
+              state.recentlyOffered.insert(state.recentlyOffered.end(), batch.begin(), batch.end());
+              if (state.recentlyOffered.size() > 40)
+                  state.recentlyOffered.erase(state.recentlyOffered.begin(), state.recentlyOffered.end() - 40);
               if (initial) {
                   state.starting = false;
                   pl->playContext(std::move(batch), 0, {kWaveContext, tr(L"Benim dalgam")});
@@ -661,7 +727,7 @@ void initPlaybackFeatures() {
         if (auto* w = ctx().window) w->invalidate();
         endlessCheck();
     });
-    ctx().accountLeaveHooks.push_back([] { cancelWave(); });
+    ctx().accountLeaveHooks.push_back([] { cancelWave(); wave().recentlyOffered.clear(); });
     // Prefetch earlier than the ordinary radio hook to avoid a gap while fetching three seeds.
     ctx().trackChangedHooks.push_back([](const Track&) {
         if (ctx().player && ctx().player->context().uri == kWaveContext) waveCheck(false);
