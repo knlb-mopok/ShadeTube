@@ -1,0 +1,41 @@
+name: MyWave Windows CI
+
+on:
+  push:
+    branches: [feature/my-wave]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mywave-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'packstepa-oss/ShadeTube' && github.ref == 'refs/heads/feature/my-wave'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release
+        shell: cmd
+        run: call build.bat Release
+      - name: Verify updater guard
+        shell: pwsh
+        run: |
+          & .\build\Release\tests\updater\mywave_update_guard_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare portable artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force mywave-artifact | Out-Null
+          Copy-Item build/Release/bin/ShadeTube.exe mywave-artifact/
+          Get-ChildItem -File -Path LICENSE* | Copy-Item -Destination mywave-artifact/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyWave-Windows-x64-${{ github.sha }}
+          path: mywave-artifact/
+          if-no-files-found: error
+          retention-days: 14
