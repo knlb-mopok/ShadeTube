@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.repository == 'packstepa-oss/ShadeTube' && github.ref == 'refs/heads/feature/my-wave'
+    if: github.repository == 'knlb-mopok/ShadeTube' && github.ref == 'refs/heads/feature/my-wave'
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
