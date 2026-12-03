@@ -1,6 +1,9 @@
 name: MyWave Upstream Sync
 
 on:
+  schedule:
+    - cron: "17 */6 * * *"
+
   workflow_dispatch:
     inputs:
       candidate_ref:
@@ -22,6 +25,17 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
 
+    permissions:
+      contents: read
+      pull-requests: read
+
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+      tag: ${{ steps.sync.outputs.tag }}
+      base: ${{ steps.sync.outputs.base }}
+      upstream: ${{ steps.sync.outputs.upstream }}
+      tree: ${{ steps.sync.outputs.tree }}
+
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,15 +45,24 @@ jobs:
 
       - name: Check and merge upstream
         id: sync
-        if: inputs.candidate_ref == ''
+        if: ${{ !inputs.candidate_ref }}
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          "changed=false" >> $env:GITHUB_OUTPUT
+
           $release = Invoke-RestMethod "https://api.github.com/repos/shadesofdeath/ShadeTube/releases/latest"
           $tag = $release.tag_name
 
-          if ($tag -notmatch '^v\d+\.\d+\.\d+$' -or $release.prerelease -or $release.draft) {
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or $release.prerelease -or $release.draft) {
               throw "Invalid upstream release"
           }
+
+          $base = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           git fetch --no-tags https://github.com/shadesofdeath/ShadeTube.git "refs/tags/${tag}:refs/mywave-upstream/latest"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -50,7 +73,6 @@ jobs:
           git merge-base --is-ancestor $commit HEAD
 
           if ($LASTEXITCODE -eq 0) {
-              "changed=false" >> $env:GITHUB_OUTPUT
               Write-Host "Already integrated: $tag"
               exit 0
           }
@@ -59,7 +81,30 @@ jobs:
               throw "Ancestry check failed"
           }
 
-          git switch -c "sync/upstream-$tag"
+          $branch = "sync/upstream-$tag"
+
+          $count = gh api --method GET "repos/$env:GITHUB_REPOSITORY/pulls" -f "head=knlb-mopok:$branch" -f "base=feature/my-wave" -f "state=all" --jq 'length'
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Pull request check failed"
+          }
+
+          if ([int]$count -gt 0) {
+              Write-Host "Pull request already exists for $tag"
+              exit 0
+          }
+
+          $existing = git ls-remote --heads origin "refs/heads/$branch"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Branch check failed"
+          }
+
+          if ($existing) {
+              throw "Integration branch already exists. Manual review required."
+          }
+
+          git switch -c $branch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           git config user.name "MyWave Sync"
@@ -72,7 +117,26 @@ jobs:
               throw "Upstream merge failed. Manual review required."
           }
 
+          git diff --cached --check
+          if ($LASTEXITCODE -ne 0) {
+              throw "Diff validation failed"
+          }
+
+          git diff --cached --quiet -- .github/workflows
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Upstream workflow changes require manual review"
+          }
+
+          $tree = git write-tree
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "base=$base" >> $env:GITHUB_OUTPUT
+          "upstream=$commit" >> $env:GITHUB_OUTPUT
+          "tree=$tree" >> $env:GITHUB_OUTPUT
           "changed=true" >> $env:GITHUB_OUTPUT
+
           Write-Host "Merged upstream $tag"
 
       - name: Build candidate
@@ -86,8 +150,6 @@ jobs:
         run: |
           $env:SHADETUBE_DATA_DIR = "$env:RUNNER_TEMP\MyWave-sync-test"
           $env:SHADETUBE_MYWAVE_UPDATE_TEST = "0"
-
-          Write-Host "Testing MyWave queue continuation"
 
           & ".\build\Release\tests\playback\playback_test.exe" --mywave-only
 
@@ -104,15 +166,12 @@ jobs:
 
           foreach ($test in $tests) {
               Write-Host "Testing $test"
-
               & ".\build\Release\tests\$test"
 
               if ($LASTEXITCODE -ne 0) {
                   throw "TEST FAILED: $test"
               }
           }
-
-          Write-Host "Testing queue logic in headless mode"
 
           & ".\build\Release\tests\queues\queues_test.exe" --headless
 
@@ -122,3 +181,88 @@ jobs:
 
           Write-Host "Full audio tests require local verification"
           Write-Host "ALL 6 CI TESTS PASSED"
+
+  create-pr:
+    needs: integration
+    if: needs.integration.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.integration.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create verified integration branch and PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.integration.outputs.tag }}
+          BASE: ${{ needs.integration.outputs.base }}
+          UPSTREAM: ${{ needs.integration.outputs.upstream }}
+          TREE: ${{ needs.integration.outputs.tree }}
+        run: |
+          set -euo pipefail
+
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$UPSTREAM" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$TREE" =~ ^[0-9a-f]{40}$ ]]
+
+          BRANCH="sync/upstream-$TAG"
+
+          CURRENT=$(git ls-remote origin refs/heads/feature/my-wave | cut -f1)
+
+          if [[ "$CURRENT" != "$BASE" ]]; then
+            echo "MyWave branch changed during testing. Stopping."
+            exit 1
+          fi
+
+          COUNT=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f "head=knlb-mopok:$BRANCH" \
+            -f "base=feature/my-wave" \
+            -f "state=all" --jq 'length')
+
+          if [[ "$COUNT" != "0" ]]; then
+            echo "Pull request already exists."
+            exit 0
+          fi
+
+          git config user.name "MyWave Sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch --no-tags https://github.com/shadesofdeath/ShadeTube.git \
+            "refs/tags/$TAG:refs/mywave-upstream/latest"
+
+          ACTUAL=$(git rev-parse 'refs/mywave-upstream/latest^{commit}')
+          [[ "$ACTUAL" == "$UPSTREAM" ]]
+
+          git merge --no-ff --no-commit "$UPSTREAM"
+
+          ACTUAL_TREE=$(git write-tree)
+
+          if [[ "$ACTUAL_TREE" != "$TREE" ]]; then
+            echo "Merged source differs from tested source."
+            exit 1
+          fi
+
+          git commit -m "Merge upstream ShadeTube $TAG into MyWave"
+
+          gh auth setup-git
+
+          git push --force-with-lease="refs/heads/$BRANCH:" \
+            origin "HEAD:refs/heads/$BRANCH"
+
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base feature/my-wave \
+            --head "$BRANCH" \
+            --draft \
+            --title "Integrate upstream ShadeTube $TAG" \
+            --body "Automated upstream integration. Windows build and six CI tests passed. Full local audio tests and manual review are required before merging."
