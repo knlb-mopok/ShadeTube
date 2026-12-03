@@ -68,7 +68,8 @@ starts instantly and stays light.
 - 🚫 **No ads, no Premium** — audio comes from YouTube, matched automatically; pick another video with
   "Wrong match?" if one is off.
 - ✨ **Smart shuffle & Enhance** — Spotify Premium's recommendations for free: smart shuffle mixes songs that fit into
-  the queue, Enhance mixes them into a playlist; add one for real with a click.
+  the queue (on Spotify playlists and Liked Songs, Spotify's own smart shuffle picks), Enhance mixes them into a
+  playlist; add one for real with a click.
 - 📻 **Radio & autoplay** — start a radio from a song, artist, album or playlist; when the queue ends, similar songs
   keep playing.
 - 🛠️ **Radio builder & several queues** — build your own endless station from up to five artists, songs, genres and
@@ -267,6 +268,7 @@ The single exe ends up in `build\Release\bin\ShadeTube.exe`. On Linux, install t
 `tools/package-linux.sh` makes the `.deb`, the AppImage and the Flatpak. Architecture, conventions, tests and the release
 process are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); changes per version in [CHANGELOG.md](CHANGELOG.md).
 Translations live in [`assets/i18n`](assets/i18n) (the Turkish text is the key) — corrections are welcome.
+Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md) for bug reports and pull requests.
 
 ## ⚖️ Disclaimer
 
@@ -293,6 +295,12 @@ The app has the same link on Home (a small card you can close), in Settings › 
 [nlohmann/json](https://github.com/nlohmann/json) ·
 [Bricolage Grotesque](https://github.com/ateliertriay/bricolage) & [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) fonts.
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Thanks to everyone who contributed code: [@andrsrjld](https://github.com/andrsrjld) (the Linux sign-in fix),
+[@BlackSoul1337](https://github.com/BlackSoul1337) (the shuffle button fix, Spotify's own smart shuffle picks) and
+[@bastiman85](https://github.com/bastiman85) (the groundwork for macOS, the IPv4 / IPv6 retry on YouTube's bot check). Thanks also to everyone who reports bugs and ideas in the
+[issues](https://github.com/shadesofdeath/ShadeTube/issues). See all
+[contributors](https://github.com/shadesofdeath/ShadeTube/graphs/contributors).
 
 ## 📄 License
 
