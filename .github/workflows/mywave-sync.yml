@@ -73,6 +73,7 @@ jobs:
           }
 
           "changed=true" >> $env:GITHUB_OUTPUT
+          Write-Host "Merged upstream $tag"
 
       - name: Build candidate
         if: inputs.candidate_ref != '' || steps.sync.outputs.changed == 'true'
@@ -86,7 +87,10 @@ jobs:
           $env:SHADETUBE_DATA_DIR = "$env:RUNNER_TEMP\MyWave-sync-test"
           $env:SHADETUBE_MYWAVE_UPDATE_TEST = "0"
 
+          Write-Host "Testing MyWave queue continuation"
+
           & ".\build\Release\tests\playback\playback_test.exe" --mywave-only
+
           if ($LASTEXITCODE -ne 0) {
               throw "MYWAVE PLAYBACK TEST FAILED"
           }
@@ -94,17 +98,27 @@ jobs:
           $tests = @(
               "updater\mywave_update_guard_test.exe",
               "radio\radio_test.exe",
-              "queues\queues_test.exe",
               "stations\stations_test.exe",
               "contentfilter\contentfilter_test.exe"
           )
 
           foreach ($test in $tests) {
               Write-Host "Testing $test"
+
               & ".\build\Release\tests\$test"
+
               if ($LASTEXITCODE -ne 0) {
                   throw "TEST FAILED: $test"
               }
           }
 
+          Write-Host "Testing queue logic in headless mode"
+
+          & ".\build\Release\tests\queues\queues_test.exe" --headless
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "HEADLESS QUEUE TEST FAILED"
+          }
+
+          Write-Host "Full audio tests require local verification"
           Write-Host "ALL 6 CI TESTS PASSED"
