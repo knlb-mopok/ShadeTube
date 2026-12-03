@@ -536,6 +536,17 @@ void testPlayer(const fs::path& tmp) {
         CHECK(started.size() == 4 && started[3] == "e");
         CHECK(player.queueGeneration() == gen);   // extend() keeps the queue
 
+        // MyWave: manual next must not wrap while waiting for new tracks.
+        started.clear();
+        player.playContext({T("a"), T("c")}, 0, {"mywave", L"MyWave"});
+        player.next();
+        player.next();
+        player.next();
+        CHECK(player.status() == Status::Idle);
+        CHECK((started == std::vector<std::string>{"a", "c"}));
+        CHECK(player.extend({T("d"), T("e")}) == 2);
+        CHECK((started == std::vector<std::string>{"a", "c", "d"}));
+
         // Header play (no start index) starts on a track the player may pick; an explicit pick plays a blocked one.
         started.clear();
         player.playContext({T("b"), T("c")}, -1, {"test2", L"Test"});

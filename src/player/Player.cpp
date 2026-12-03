@@ -678,6 +678,13 @@ void Player::advance(bool userInitiated) {
     // first playable slot.
     if (const int next = playableFrom(pos_ + 1, 1); next >= 0) {
         pos_ = next;
+    } else if (userInitiated && repeat_ == RepeatMode::Off && context_.uri == "mywave") {
+        if (resolveCts_) resolveCts_->cancel();
+        currentTag_ = ++tagCounter_;
+        pendingSeekMs_ = -1;
+        dropPrepared();
+        stopAtEnd();
+        return;
     } else if (repeat_ != RepeatMode::Off || userInitiated) {
         if (playableFrom(0, 1) < 0) {   // everything is blocked: stay on the finished item (Play replays it)
             if (pos_ < 0) pos_ = 0;
