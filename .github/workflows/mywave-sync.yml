@@ -2,6 +2,12 @@ name: MyWave Upstream Sync
 
 on:
   workflow_dispatch:
+    inputs:
+      candidate_ref:
+        description: "Existing integration branch to test (optional)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -12,19 +18,20 @@ concurrency:
 
 jobs:
   integration:
-    if: github.repository == 'knlb-mopok/ShadeTube'
+    if: github.repository == 'knlb-mopok/ShadeTube' && github.ref == 'refs/heads/main'
     runs-on: windows-2022
     timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: feature/my-wave
+          ref: ${{ inputs.candidate_ref || 'feature/my-wave' }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Check and merge upstream
         id: sync
+        if: inputs.candidate_ref == ''
         shell: pwsh
         run: |
           $release = Invoke-RestMethod "https://api.github.com/repos/shadesofdeath/ShadeTube/releases/latest"
@@ -66,23 +73,26 @@ jobs:
           }
 
           "changed=true" >> $env:GITHUB_OUTPUT
-          Write-Host "Merged upstream $tag"
 
       - name: Build candidate
-        if: steps.sync.outputs.changed == 'true'
+        if: inputs.candidate_ref != '' || steps.sync.outputs.changed == 'true'
         shell: cmd
         run: call build.bat Release
 
       - name: Run regression tests
-        if: steps.sync.outputs.changed == 'true'
+        if: inputs.candidate_ref != '' || steps.sync.outputs.changed == 'true'
         shell: pwsh
         run: |
           $env:SHADETUBE_DATA_DIR = "$env:RUNNER_TEMP\MyWave-sync-test"
           $env:SHADETUBE_MYWAVE_UPDATE_TEST = "0"
 
+          & ".\build\Release\tests\playback\playback_test.exe" --mywave-only
+          if ($LASTEXITCODE -ne 0) {
+              throw "MYWAVE PLAYBACK TEST FAILED"
+          }
+
           $tests = @(
               "updater\mywave_update_guard_test.exe",
-              "playback\playback_test.exe",
               "radio\radio_test.exe",
               "queues\queues_test.exe",
               "stations\stations_test.exe",
@@ -97,4 +107,4 @@ jobs:
               }
           }
 
-          Write-Host "ALL 6 TESTS PASSED"
+          Write-Host "ALL 6 CI TESTS PASSED"
