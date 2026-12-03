@@ -1,0 +1,100 @@
+name: MyWave Upstream Sync
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mywave-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  integration:
+    if: github.repository == 'knlb-mopok/ShadeTube'
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feature/my-wave
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check and merge upstream
+        id: sync
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod "https://api.github.com/repos/shadesofdeath/ShadeTube/releases/latest"
+          $tag = $release.tag_name
+
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$' -or $release.prerelease -or $release.draft) {
+              throw "Invalid upstream release"
+          }
+
+          git fetch --no-tags https://github.com/shadesofdeath/ShadeTube.git "refs/tags/${tag}:refs/mywave-upstream/latest"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $commit = git rev-parse 'refs/mywave-upstream/latest^{commit}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git merge-base --is-ancestor $commit HEAD
+
+          if ($LASTEXITCODE -eq 0) {
+              "changed=false" >> $env:GITHUB_OUTPUT
+              Write-Host "Already integrated: $tag"
+              exit 0
+          }
+
+          if ($LASTEXITCODE -ne 1) {
+              throw "Ancestry check failed"
+          }
+
+          git switch -c "sync/upstream-$tag"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git config user.name "MyWave Sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git merge --no-ff --no-commit $commit
+
+          if ($LASTEXITCODE -ne 0) {
+              git diff --name-only --diff-filter=U
+              throw "Upstream merge failed. Manual review required."
+          }
+
+          "changed=true" >> $env:GITHUB_OUTPUT
+          Write-Host "Merged upstream $tag"
+
+      - name: Build candidate
+        if: steps.sync.outputs.changed == 'true'
+        shell: cmd
+        run: call build.bat Release
+
+      - name: Run regression tests
+        if: steps.sync.outputs.changed == 'true'
+        shell: pwsh
+        run: |
+          $env:SHADETUBE_DATA_DIR = "$env:RUNNER_TEMP\MyWave-sync-test"
+          $env:SHADETUBE_MYWAVE_UPDATE_TEST = "0"
+
+          $tests = @(
+              "updater\mywave_update_guard_test.exe",
+              "playback\playback_test.exe",
+              "radio\radio_test.exe",
+              "queues\queues_test.exe",
+              "stations\stations_test.exe",
+              "contentfilter\contentfilter_test.exe"
+          )
+
+          foreach ($test in $tests) {
+              Write-Host "Testing $test"
+              & ".\build\Release\tests\$test"
+              if ($LASTEXITCODE -ne 0) {
+                  throw "TEST FAILED: $test"
+              }
+          }
+
+          Write-Host "ALL 6 TESTS PASSED"
