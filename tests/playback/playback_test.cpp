@@ -486,6 +486,56 @@ private:
 using TestOutput = st::audio::MiniaudioOutput;   // its simulated device outage
 #endif
 
+void testMyWaveOnly(const fs::path& tmp) {
+    std::printf("MyWave: queue continuation without audio timing\n");
+    st::Dispatcher::init();
+
+    const auto wav = tmp / "mywave.wav";
+    writeWav(wav, 1200);
+
+    auto T = [](const std::string& id) {
+        Track t;
+        t.id = id;
+        t.name = "Track " + id;
+        t.durationMs = 1200;
+        return t;
+    };
+
+    st::youtube::MatchService matcher{YoutubeExplode::YoutubeClient()};
+    {
+        std::vector<std::string> started;
+        st::player::Player player(matcher);
+        player.setVolume(0.f);
+        player.setRepeat(st::RepeatMode::Off);
+        player.setShuffle(false);
+        player.localFileFor = [&](const std::string&) {
+            return wav.wstring();
+        };
+        player.onTrackChanged = [&](const Track& t) {
+            started.push_back(t.id);
+        };
+
+        player.playContext({T("a"), T("b")}, 0, {"mywave", L"MyWave"});
+        const auto gen = player.queueGeneration();
+
+        player.next();
+        player.next();
+        player.next();
+
+        CHECK(player.status() == st::player::Status::Idle);
+        CHECK(player.remainingPlayable() == 0);
+        CHECK((started == std::vector<std::string>{"a", "b"}));
+        CHECK(player.extend({T("c"), T("d")}) == 2);
+        CHECK((started == std::vector<std::string>{"a", "b", "c"}));
+
+        player.next();
+        CHECK(started.back() == "d");
+        CHECK(player.queueGeneration() == gen);
+    }
+
+    st::Dispatcher::shutdown();
+}
+
 void testPlayer(const fs::path& tmp) {
     std::printf("player: skips + endless hooks (local WAVs, volume 0)\n");
     using st::player::Status;
@@ -766,10 +816,14 @@ int wmain(int argc, wchar_t** argv) {
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp);
     SetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", (tmp / L"profile").c_str());   // never the user's profile
-    testBlacklist(tmp);
-    testMime();
-    testDecode(tmp, argc > 1 ? fs::path(argv[1]) : fs::path{});
-    testPlayer(tmp);
+    if (argc > 1 && std::wstring(argv[1]) == L"--mywave-only") {
+        testMyWaveOnly(tmp);
+    } else {
+        testBlacklist(tmp);
+        testMime();
+        testDecode(tmp, argc > 1 ? fs::path(argv[1]) : fs::path{});
+        testPlayer(tmp);
+    }
     fs::remove_all(tmp, ec);
     std::printf(g_failures ? "\n%d FAILED\n" : "\nall passed\n", g_failures);
     return g_failures ? 1 : 0;
