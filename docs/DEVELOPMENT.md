@@ -85,6 +85,18 @@ downloads in the Music folder's `ShadeTube`, sockets and locks in `$XDG_RUNTIME_
 `/mnt/c` (much slower); WSLg plays sound on the Windows speakers, so test programs that play audio run with the null
 backend or at volume 0.
 
+### macOS (in progress)
+
+macOS builds the Linux sources with Homebrew's libraries and Apple clang ([3.88](#388-macos-port)). For now the
+modules build; song recognition and the app itself follow with their macOS files.
+
+```sh
+brew install ninja pkgconf glib libsecret curl openssl@3 ffmpeg gtk4 librsvg icu4c webp jpeg-turbo libpng \
+    cairo pango harfbuzz fontconfig gdk-pixbuf
+./build-mac.sh Debug                  # configure (Ninja, Homebrew's pkg-config paths) + build -> build/mac-debug
+./build-mac.sh Release st_core        # one target
+```
+
 ## 2. Repository layout
 
 ```
@@ -1087,10 +1099,32 @@ the flag (session.json `"rec"`), the badges (`smartshuffle::drawBadge`) and menu
   the heart. Playing the list plays them in order. The track menus (table, queue, player bar) offer "Bu öneriyi listeye
   ekle" and "Önerileri gösterme"; anything else the menu does with a recommendation (queue, playlist, download, drag)
   makes it an ordinary song.
-- **Sources** (`recommend()`, a worker per collection, cached 30 minutes, at most 12 collections): Spotify's song radios
-  of up to 3 of the collection's Spotify songs (logged in; a 429 pauses them for 10 minutes); below 20 candidates the
-  popular recordings of ListenBrainz's similar artists for its 2 most frequent MusicBrainz artists; then local-library
-  songs by its artists.
+- **Spotify's own smart shuffle** (`spotify/Enhance.cpp`, the `Lens` state in `app/SmartShuffle`): smart shuffle on a
+  Spotify playlist or Liked Songs, logged in, takes the picks Spotify's web player gets. `context-resolve/v1/<uri>?
+  spotify-apply-lenses=enhance` returns the list (one page, 649 items included) with its own songs and the picks
+  (`metadata.provider` "enhanced_recommendation") and `metadata["shuffle.distribution"]` "d(N)", each item's slot in
+  Spotify's order;
+  the lens works only as a query parameter, and the web player's token of a free account is enough (no
+  `client-token`). Liked Songs answer 404 with the lens, so they go through the web player's mirror playlist
+  `Api::kLikedSongsMirror` (one id for everyone, resolved to the token owner's Liked Songs). Turning smart shuffle on
+  (`setMode`) sends `"reset"` to `playlist/v2/playlist/<id>/signals?spotify-apply-lenses=enhance` for the playing list
+  (a new set, as the web player does) and then one resolve; any other list gets one resolve the first time it plays
+  in that turn-on. The picks keep Spotify's order (`Api::enhancedPicks`: by slot, those without one after them) and
+  pass `smartmix::inOrder` (the filter of `candidates()` without its reordering); `Api::track` fetches their metadata
+  8 at a time, as the next `kWindow` slots need them; `insertionPoints` places them like any recommendation. An
+  error, an empty answer, picks that ran out or a 429 (which also starts the 10-minute pause of `recommend()`) send
+  the collection to `recommend()` until smart shuffle is turned on again; nothing goes to Spotify while logged out
+  or with smart shuffle off. "Bu şarkıyı önerme" on a pick (queue and track menus) is `hide()`: in smart shuffle the
+  pick leaves the upcoming queue at once and the local hide keeps it out; a Spotify pick is also sent as `"minus"`
+  (`SignalData{1: "enhance", 3: the row uid's bytes}`, base64) and the list is resolved once more for Spotify's new
+  set (the metadata fetched so far stays). Both signals change the user's Spotify account, not only ShadeTube: after a
+  `"reset"` the Spotify apps on other devices get the new set of picks for that list too, and a `"minus"` stays in
+  effect on Spotify's side. "+" (`add()`) is unchanged: it adds the song to the collection and sends no `"plus"`
+  signal.
+- **Sources** (`recommend()`, a worker per collection, cached 30 minutes, at most 12 collections; for Spotify lists in
+  smart shuffle only when Spotify's own picks aren't to be had): Spotify's song radios of up to 3 of the collection's
+  Spotify songs (logged in; a 429 pauses them for 10 minutes); below 20 candidates the popular recordings of
+  ListenBrainz's similar artists for its 2 most frequent MusicBrainz artists; then local-library songs by its artists.
 
 ### 3.20 Smart lists
 
@@ -5150,6 +5184,18 @@ pass their offline tests on Linux; Windows builds exactly as before.
   network drops them. A module with its own CURL handle (alternative
   sources, radio, podcasts) calls `http::prepareCurl(handle, url)` for the shared pool and proxy, and
   `proxy::reportCurl(handle, code)` after the transfer.
+- **Address family (YouTube's bot check)**: "Sign in to confirm you're not a bot" is per address, and on some
+  networks YouTube flags the IPv6 address and not the IPv4 one, or the other way round. When the stream manifest fails
+  with it, `MatchService` (`manifestOverFamilies`) tries IPv4, then IPv6, once each; the first that plays is kept for
+  the session (`http::setYoutubeFamily`, not saved), else the family goes back and the first error stands. Not with a
+  named proxy (it decides the route). `prepare()` sets `CURLOPT_IPRESOLVE` on every handle: YouTube's own hosts
+  (youtube.com, youtu.be, googlevideo.com) use that family, a googlevideo URL always the family of the address it was
+  handed out to (`ip=<addr>` / `/ip/<addr>/`, `http::familyOfUrl`), so a playing stream keeps working across a switch;
+  every other host is unchanged (any family). Only for direct transfers: through a proxy (`proxy::applyToCurl` returns
+  whether the transfer goes through one: the named proxy, or the environment's / GNOME's in Sistem) it stays any
+  family, since the family would be that of the connection to the proxy, and the proxy decides the route. YoutubeExplode's "not available" error now carries the player's reason,
+  which is how the bot check is told apart from a removed video. Dev: `SHADETUBE_YOUTUBE_FAMILY=v4|v6` starts on that
+  family. Windows (WinHTTP) has no per-request family: unchanged there.
 - **Proxy**: libcurl speaks HTTP and SOCKS5 (`socks5h`, the proxy resolves names) itself, so Linux has no local bridge;
   `proxy::openConnection` gives a socket tunnelled through the proxy for raw TCP. Every transfer through the named proxy
   reports success or the kind of problem (name not found, unreachable, timeout, refused, credentials wanted or
@@ -5591,6 +5637,33 @@ desktop file, the metainfo, the icons, the Flatpak, the GTK application id; the 
   user, `xvfb-run` + `dbus-run-session`: 58 programs, `audio` skipped offline); `codecs`, `tags` and `video` also pass
   inside `org.gnome.Platform//51` (built with its SDK, GCC 16).
 
+### 3.88 macOS port
+
+macOS reuses the Linux port: `ST_MAC` is set together with `ST_LINUX`, so the
+same `_linux` sources and the same Homebrew counterparts of the Linux libraries (GLib, GTK 4, cairo / Pango, librsvg,
+FFmpeg, libcurl, OpenSSL, libsecret, ICU) build it. Windows and Linux build exactly as before.
+
+- **Shims instead of edits**: the few glibc-only names the Linux sources use are mapped in
+  `src/compat/mac/MacCompat.h`, force-included (`-include`) into every C++ / ObjC++ file of our targets on macOS only:
+  `SOCK_CLOEXEC` / `SOCK_NONBLOCK` (set with `fcntl` after `socket()`, plus `SO_NOSIGPIPE`), `accept4`, the one-argument
+  `pthread_setname_np`, `explicit_bzero` (`memset_s`), `st_mtim` (`st_mtimespec`), `AI_IDN`, `O_TMPFILE` (0: the open
+  fails and `ProgressiveBuffer` falls back to `mkostemp` + `unlink`), `posix_fallocate` (`F_PREALLOCATE` + `ftruncate`)
+  and the `ARPHRD_` constants. The same folder holds stand-ins for `<malloc.h>` (`malloc_trim` = the default zone's
+  pressure relief) and `<mntent.h>` (no `/etc/fstab` to read: no mount points). Linux and Windows never include it.
+- **Where the code differs** (`#ifdef __APPLE__`, Linux unchanged): `audio/Platform_linux` (no eventfd: an event is a
+  non-blocking pipe, readable while set; a lower thread priority is the thread's QoS class, since `setpriority` with
+  Darwin's `SYS_gettid` would lower the whole process), `app/Bpm` (the same QoS), and three places that use the time
+  zone database Apple's libc++ doesn't have (`current_zone`, `clock_cast`): Home's greeting (`localtime_r`), the
+  Spotify zone (`/etc/localtime`'s link target) and MusicBrainz's disk cache (`file_clock::to_sys`).
+- **Build**: Mach-O linker flags (`-dead_strip` instead of `--gc-sections` / `--as-needed`), and `cmake/Assets.cmake`
+  writes the Mach-O form of the embedded assets (leading underscore, `.private_extern`, `__TEXT,__const`); the ELF
+  output for Linux is the same as before. `build-mac.sh` configures with Homebrew's keg-only `pkg-config` paths
+  (OpenSSL 3, ICU, curl, libpng, libjpeg-turbo).
+- **Not yet**: `recognize` (PulseAudio capture) and `app` (WebKitGTK login, MPRIS, the StatusNotifierItem tray) are off
+  on macOS (`ST_LINUX_recognize` / `ST_LINUX_app` in the top-level CMakeLists.txt) until their macOS files land.
+- **Checked**: on macOS 27 (Apple Silicon, Apple clang 21, Homebrew GTK 4.24) every other module builds
+  (`./build-mac.sh Debug`).
+
 ## 4. Coding conventions
 
 - C++20, MSVC `/W4 /permissive- /utf-8`. Namespace `st::<module>`. Files `PascalCase.h/.cpp`.
@@ -5695,7 +5768,7 @@ Console programs under `build\<Config>\tests\<module>\`; they print each check a
 | `radio_test` | radio-browser.info parsing (fixtures), codec filter, station -> track mapping, genre labels, `radio.json` store | offline; `live` (discovery, lists, failover; never counts a click) |
 | `liveaudio_test` | live-stream parsers (MPEG / ADTS / ICY / Ogg / TS / playlists / HLS), the engine against `mock_icecast.py` (reconnects, stalls, format changes, HLS, Ogg Opus and Ogg Vorbis when ffmpeg is on PATH), the Player with live items | offline (Python on PATH); `--long`; `live [count]` (real stations, a few of every codec family incl. OGG / OPUS) |
 | `winshell_test` | jump-list commands, glyph icons, thumbnail buttons, taskbar progress states, the accent-tinted app icon (sizes, colors, the logo's color against `app.ico`, `WindowIcon` on a test window: sizes, no re-render, no leaked handles, class icon back), AUMID / Start menu identity under a test id | default; `--start-menu`; `--icons <dir> [RRGGBB…]` (writes the tinted icon as `.ico` files to look at) |
-| `smartshuffle_test` | track keys and exclusions, candidate filter, queue insertion points (spacing, window, idempotence), `interleave`, a real `Player` (insert / drop / clear recommendations, session flag) | offline; needs an audio device |
+| `smartshuffle_test` | track keys and exclusions, candidate filter, `inOrder` (Spotify's picks keep their order), queue insertion points (spacing, window, idempotence), `interleave`, Spotify's smart shuffle (`parseEnhancedContext`: `metadata.provider`, `shuffle.distribution` slots, missing / unreadable slots, items without a uri; `enhancedPicks` order and duplicates; the requests on a recording transport: URLs, headers, the reset / minus bodies, a 429 with Retry-After, a refused URI), a real `Player` (insert / drop / clear recommendations, session flag) | offline; needs an audio device (Linux: the null backend) |
 | `queues_test` | several queues (3.77): `QueueSet` (add / rename / activate / remove, limits, numbers), its `session.json` part (round trip, damaged lists), a real `Player` on generated WAVs (switch while playing / paused, empty queues, new, move the upcoming songs, delete the active one, shuffle order and repeat per queue, restore after a restart, unshuffle by saved ranks) | offline; needs an audio device |
 | `stations_test` | radio builder (3.78): the LB Radio prompt, knob → mode → popularity, LB answers from fixtures (JSPF, the 401 body, tag / artist radio, recording metadata), the batch mix (share, era, blocklist, exclusions, duplicates, artist rules, determinism), `stations.json` (round trip, damage, limits), names and keys | offline; `live` (artist / tag radio, metadata, explore's 401 without a token) |
 | `shortcuts_test` | key combo text form, default bindings, conflicts / reset / normalize, reserved keys, palette fuzzy ranking, the zoom keys' fallbacks on US / Turkish Q / German layouts (layouts it loads are unloaded again) and the zoom steps, the Run value (in a test key) | offline |
