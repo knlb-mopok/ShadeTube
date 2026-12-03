@@ -6,7 +6,9 @@
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cwctype>
@@ -63,8 +65,7 @@ bool RecentSearches::sameQuery(std::wstring a, std::wstring b) {
     b = normalizeQuery(b);
     std::replace(a.begin(), a.end(), L'İ', L'i');
     std::replace(b.begin(), b.end(), L'İ', L'i');
-    return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) ==
-           CSTR_EQUAL;
+    return equalsIgnoreCase(a, b);
 }
 
 bool RecentSearches::same(const RecentItem& a, const RecentItem& b) {
@@ -298,9 +299,7 @@ void sortReleases(std::vector<Album>& releases, Order order) {
     if (order == Order::Name) {
         std::stable_sort(releases.begin(), releases.end(), [](const Album& x, const Album& y) {
             const std::wstring a = toWide(x.name), b = toWide(y.name);
-            return CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE | SORT_DIGITSASNUMBERS, a.data(),
-                                   static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), nullptr, nullptr,
-                                   0) == CSTR_LESS_THAN;
+            return compareText(a, b, true) < 0;
         });
         return;
     }
@@ -314,12 +313,14 @@ void sortReleases(std::vector<Album>& releases, Order order) {
     });
 }
 
-std::optional<Album> newestRelease(const ArtistPage& p) {
-    if (!p.latest.id.empty() && !p.latest.name.empty()) return p.latest;
+std::optional<Album> newestRelease(const ArtistPage& p, const std::string& today) {
+    auto ahead = [&](const Album& a) { return !today.empty() && compareDates(a.firstReleaseDate, today) > 0; };
+    if (!p.latest.id.empty() && !p.latest.name.empty() && !ahead(p.latest)) return p.latest;
     const Album* best = nullptr;
     for (const auto* list : {&p.albums, &p.singles})
         for (const auto& a : *list)
-            if (!a.firstReleaseDate.empty() && (!best || compareDates(a.firstReleaseDate, best->firstReleaseDate) > 0))
+            if (!a.firstReleaseDate.empty() && !ahead(a) &&
+                (!best || compareDates(a.firstReleaseDate, best->firstReleaseDate) > 0))
                 best = &a;
     if (best) return *best;
     return std::nullopt;

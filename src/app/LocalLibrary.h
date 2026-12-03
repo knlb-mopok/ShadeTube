@@ -3,9 +3,11 @@
 //
 // local::scan() walks the folders recursively on worker threads (never the UI thread), reads the tags of new or
 // changed files through the Windows property system (System.Title, Music.Artist, Music.AlbumArtist,
-// Music.AlbumTitle, Music.TrackNumber, Music.DiscNumber, Media.Duration, Media.Year; the file name "Artist - Title"
+// Music.AlbumTitle, Music.TrackNumber, Music.DiscNumber, Media.Duration, Media.Year, Music.Genre; the file name "Artist - Title"
 // is the fallback) and copies embedded cover art (System.ThumbnailStream: ID3 APIC / MP4 covr / FLAC PICTURE /
-// WM/Picture) once into a cover folder; files without one use the folder's cover.jpg / folder.jpg. The index
+// WM/Picture) once into a cover folder; files without one use the folder's cover.jpg / folder.jpg. Linux reads the
+// tags with audio/TagWriter's reader (MP3 / FLAC / MP4) and the Ogg reader, the duration and the other formats through
+// FFmpeg's demuxer. The index
 // (%LOCALAPPDATA%\ShadeTube\local-library.json: path, size, mtime + tags) lets a rescan skip unchanged files.
 // The user's files are only read here; the tag editor (app/TagEditor, audio/TagWriter) writes them when the user
 // edits their tags, and hands the re-read entries back through LocalLibrary::updateEntries().
@@ -14,7 +16,7 @@
 // are carried over unchanged and no cover is pruned, so they come back as soon as it is reachable again. Only a
 // folder that is really gone from a reachable volume drops its tracks.
 //
-// Tracks get the id "local:<FNV-1a 64 of the lower-cased full path>" (stable across rescans); artist and album
+// Tracks get the id "local:<FNV-1a 64 of the full path, lower-cased on Windows>" (stable across rescans); artist and album
 // ids stay empty, so no Spotify / MusicBrainz action ever sees them. Covers are "file:///" catalog images
 // (gfx::ImageCache reads them in place). Paths longer than MAX_PATH are opened with the "\\?\" prefix.
 //
@@ -55,6 +57,8 @@ struct Entry {
     bool tagged = false;                 // the title came from the file's tags
     std::wstring cover;                  // image file, "" = none
     bool embeddedCover = false;          // `cover` is our extracted copy (else the user's own folder image)
+    std::vector<std::string> genres;     // the genre tag (ID3 TCON / MP4 / WMA: Music.Genre; Vorbis GENRE), split
+    bool genresRead = true;              // false: an index row from before genres were read (the next scan reads it)
 };
 
 struct ScanStats {
@@ -169,11 +173,35 @@ int pruneCovers(const std::filesystem::path& coverDir, const std::vector<Entry>&
 // Path for Settings::localFolders: absolute, normalized, no trailing separator (except a drive root); "" when it
 // can't be stored (e.g. a name with an unpaired UTF-16 surrogate, which the UTF-8 settings / index can't hold).
 std::wstring normalizeFolder(const std::wstring& path);
-// `path` equals or lies inside `folder` (both normalized, case-insensitive).
+// `path` equals or lies inside `folder` (both normalized; case-insensitive on Windows, exact on Linux).
 bool isUnder(const std::wstring& path, const std::wstring& folder);
 // A scan of `parent` reaches the folder `child`: it lies inside `parent` and no folder on the way is one the walk
 // skips (junction / symlink, hidden, system, "." prefixed). Touches the disk (attributes of each level).
 bool walkedFrom(const std::wstring& parent, const std::wstring& child);
+
+#ifndef _WIN32
+// Linux (stat(2), links followed): a regular file's size and last write time as Entry keeps them (FILETIME ticks);
+// false when it is missing or not a regular file. isDirectory: the path is a folder.
+bool fileInfo(const std::wstring& path, int64_t& size, uint64_t& mtime);
+bool isDirectory(const std::wstring& path);
+
+// The mount points of an fstab file, each with whether a mounts file (the /proc/self/mounts format) lists it. A folder
+// on one that isn't mounted is unreachable: its drive is unplugged or its share offline, and the mount folder left
+// behind lists fine but empty (no error to go by, as there is on Windows). scan() reads the system's once per scan.
+class FstabMounts {
+public:
+    explicit FstabMounts(const char* fstab = "/etc/fstab", const char* mounts = "/proc/self/mounts");
+    // `dir` is on a mount point of the fstab that isn't mounted (the deepest one holding it decides).
+    bool offline(const std::wstring& dir) const;
+
+private:
+    struct Point {
+        std::string dir;
+        bool mounted;
+    };
+    std::vector<Point> points_;   // deepest first; "/" and "none" / "swap" entries left out
+};
+#endif
 
 } // namespace local
 

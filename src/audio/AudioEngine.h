@@ -16,6 +16,12 @@
 // exclusive mode is tried again at the next open. Equalizer, normalisation, limiter, crossfade, speed and the preview
 // voice work as in shared mode.
 //
+// Headphone correction (setDeviceEq): a parametric equalizer (audio/ParametricEq, AutoEq / Equalizer APO profiles) after
+// the 10-band one, per output device: the engine applies the profile of the endpoint it has open and switches with it.
+//
+// Speech processing (StreamSource::speech, setSpeech; podcast episodes): silence trimming between the time stretcher and
+// the rest of the chain, and the voice boost before the equalizers (audio/SpeechDsp). Positions stay in track time.
+//
 // Threading: the engine owns one decode/render thread. All public methods are thread-safe and
 // non-blocking (commands are queued to the engine thread). Events are raised ON THE ENGINE THREAD;
 // the app marshals them to the UI thread with st::Dispatcher::post.
@@ -32,7 +38,14 @@
 // Crossfade: a preloaded track whose StreamSource::crossfadeMs > 0 starts that long before the current one ends and the
 // two are mixed with equal-power curves (the caller decides per transition: e.g. none within an album). It needs the
 // next track decoded in time and the same output format; otherwise the handoff stays gapless. Every track decodes to the
-// device's mix rate, so formats normally match. Not while either plays at another speed than 1.
+// device's mix rate, so formats normally match. Not while either plays at another speed than 1. The preloaded track's
+// StreamSource::transition picks how: a plain crossfade of the last crossfadeMs, a smart one (a song that went silent
+// hands over at once, the next one's leading silence is skipped) or AutoMix (audio/AutoMix: beat-matched, from the
+// beat grids of both songs; it falls back to the smart crossfade when there is no plan in time). If the incoming track
+// ends before the fade does, the outgoing one keeps fading under whatever follows (or alone); a track that decodes to
+// nothing is never crossed into. A track opened or promoted with Transition::AutoMix runs through its crossover's
+// allpass (flat magnitude, a phase shift below ~160 Hz) from its first frame, so the bass swap never blends a filtered
+// and an unfiltered copy of the same song.
 //
 // Preview voice (song preview, app/Preview): openPreview() loads a second track that plays over the current one through
 // the same equalizer (its own filter state), volume, limiter and device, with its own loudness gain. Once it has
@@ -44,15 +57,25 @@
 // throughout: open / pause / seek / stop of it work as usual (a track opened meanwhile stays held as long as the
 // preview plays). One preview at a time: a new one replaces the last (an audible one fades out under it).
 #include "audio/Equalizer.h"
+#include "audio/ParametricEq.h"
+#include "audio/SpeechDsp.h"
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace st::audio {
+
+// How a preloaded track with StreamSource::crossfadeMs > 0 is mixed in (see "Crossfade" above).
+enum class Transition {
+    Crossfade,   // the last crossfadeMs of the current track, equal power
+    Smart,       // ... and a silent end hands over at once (0.5 s), the incoming track's leading silence is skipped
+    AutoMix,     // beat-matched (audio/AutoMix); Smart when the songs give no plan or the analysis isn't ready in time
+};
 
 struct StreamSource {
     std::string url;              // direct media URL (googlevideo) - or empty when localPath is set
@@ -64,10 +87,15 @@ struct StreamSource {
     bool replayGain = false;      // local file: gainDb is added to the file's ReplayGain track gain; no tag = no gain
     float maxBoostDb = 8;         // replayGain: the most the sum may raise the level
     int crossfadeMs = 0;          // as a preloaded next track: crossfade into it over this long (0 = gapless)
+    Transition transition = Transition::Smart;   // ... and how (crossfadeMs > 0 only); AutoMix on an opened track:
+                                                  // its crossover path is engaged from the start (see "Crossfade")
     float speed = 1;              // playback speed, pitch kept (audio/TimeStretch, 0.5 .. 3); live streams play at 1
+    SpeechDsp speech;             // podcast episodes: silence trimming / voice boost (audio/SpeechDsp); not live streams
     uint64_t tag = 0;             // opaque caller id, echoed back in events
     bool live = false;            // endless internet-radio stream (url = station / playlist / HLS URL)
     bool allowLocalNetwork = false;   // live: may reach this machine / its network (a test server); else public only
+    std::string userAgent;        // the download's User-Agent; "" = the default (browser-like) one. Podcast episodes
+                                  // send the podcast client's (Buzzsprout's CDN answers 403 to browser-like agents)
     // A download (url) that arrived completely: called once on its download thread with the whole stream, valid only
     // during the call (the song cache keeps a copy, player/AudioCache). Not for local files or live streams.
     std::function<void(const uint8_t* data, int64_t length)> onComplete;
@@ -81,7 +109,9 @@ enum class ErrorKind {
     UnsupportedFormat,  // no decoder for the codec / container (another codec than Opus / Vorbis in WebM, AAC on a
                         //   Windows N without the Media Feature Pack) -> caller retries with mp4;
                         //   live: a codec / container the engine can't play (FLAC, AC-3, SAMPLE-AES...)
-    Device,             // audio device error (engine keeps retrying on device change)
+    Device,             // no output device opens (none, held exclusively by another app, unplugged): reported once per
+                        //   outage with the published tag; the engine keeps trying (every second, and on a device
+                        //   change) and publishes Loading instead of Playing until one opens, then plays on
     Other,
 };
 
@@ -90,6 +120,12 @@ struct EngineEvents {
     // Current track finished. If a preloaded track existed, playback has ALREADY continued with it
     // gaplessly and `nextTag` is its tag; otherwise nextTag == 0.
     std::function<void(uint64_t finishedTag, uint64_t nextTag)> onEnded;
+    // A track failed for good (the engine let go of it), or no device opens (ErrorKind::Device, nothing let go of). Only
+    // tracks the engine plays are reported: a preloaded track
+    // that fails while it waits is dropped without an event (open() of it starts it anew). So an error carrying the
+    // preloaded track's tag means the engine had already moved on to it at the current track's end (gapless or
+    // crossfading; onEnded comes only once it is heard) and it failed before it was heard; state and position are
+    // still published for the finished track then.
     std::function<void(ErrorKind kind, const std::string& message, uint64_t tag)> onError;
     // Live streams: the station's title (ICY StreamTitle / ID3 / Ogg comments, UTF-8, "" = cleared) changed. Fired
     // when the audio it belongs to becomes audible, not when it is received.
@@ -104,6 +140,7 @@ struct OutputDevice {
     std::wstring id;              // WASAPI endpoint id (StreamSource-independent; persisted by the caller)
     std::wstring name;            // friendly name ("Hoparlör (Realtek(R) Audio)")
     bool isDefault = false;       // the Windows default (console) render device
+    bool headphones = false;      // its form factor is headphones or a headset
 };
 
 // What the output does now (Ayarlar > Ses shows it).
@@ -116,6 +153,9 @@ struct OutputInfo {
     uint32_t sampleRate = 0, channels = 0;
     uint32_t bits = 0, validBits = 0;     // the device format in exclusive mode (shared: 32-bit float to the mixer)
     bool floatFormat = false;
+    // The endpoint the output uses (the last one opened; "" before the first open): its id, name and form factor.
+    std::wstring deviceId, deviceName;
+    bool headphones = false;
 };
 
 // What the engine knows about the live stream being played (all empty / 0 while nothing live plays).
@@ -168,6 +208,13 @@ public:
 
     // Equalizer for everything played (applied within ~10 ms, no restart).
     void setEqualizer(const EqSettings& eq);
+    // Headphone correction per output device (endpoint id -> profile): whatever plays goes through the profile of the
+    // device the engine has open (none = no correction), from the next block on and again whenever the device changes.
+    void setDeviceEq(std::map<std::wstring, PeqProfile> profiles);
+    // Speech processing of the track with this tag (the current one: from now on; a preloaded one: when it starts).
+    void setSpeech(uint64_t tag, SpeechDsp speech);
+    // Listener time silence trimming has saved since the engine started (ms of audio left out). Any thread.
+    int64_t silenceTrimmedMs() const;
     // Render device: a WASAPI endpoint id, or "" to follow the Windows default. A device that is missing (unplugged)
     // falls back to the default and is taken again when it comes back.
     void setOutputDevice(const std::wstring& id);
@@ -184,6 +231,7 @@ public:
     int64_t positionMs() const;
     int64_t durationMs() const;
     float bufferedFraction() const;   // 0..1 of the current track downloaded
+    bool automixing() const;          // an AutoMix overlap is playing (the player bar's "AUTOMIX" badge)
 
     // Audio clock for a picture that follows the sound (video mode): the track position heard at `atMs` (a QPC time
     // in ms, the same clock as ui::frame::realNow), with the output latency (the audio engine's stream latency and the

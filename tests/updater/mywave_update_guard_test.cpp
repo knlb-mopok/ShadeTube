@@ -57,9 +57,9 @@ int main() {
     r.assets.front() = valid; r.assets.front().name = "ShadeTube-0.3.1-win64.zip"; channel = channel && !up::pickAsset(r);
     r.assets.front() = valid; r.tag = "v0.3.1"; channel = channel && !up::pickAsset(r);
     const std::filesystem::path exe(ST_MYWAVE_EXE);
-    bool marker = up::fileMyWaveVersion(exe) == "0.3.3";
-    try { up::verifyMyWaveExe(exe, "0.3.3"); } catch (...) { marker = false; }
-    marker = marker && blocked([&] { up::verifyMyWaveExe(exe, "0.3.4"); });
+    bool marker = up::fileMyWaveVersion(exe) == "0.3.4";
+    try { up::verifyMyWaveExe(exe, "0.3.4"); } catch (...) { marker = false; }
+    marker = marker && blocked([&] { up::verifyMyWaveExe(exe, "0.3.5"); });
     std::printf("fork tags: %s; asset policy: %s; executable marker: %s\n",
                 tags ? "PASS" : "FAIL", channel ? "PASS" : "FAIL", marker ? "PASS" : "FAIL");
     return disabled && checkBlocked && installBlocked && tags && channel && marker && optIn ? 0 : 1;

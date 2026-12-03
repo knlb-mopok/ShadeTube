@@ -5,6 +5,7 @@
 #include "app/AppContext.h"
 #include "app/Bpm.h"
 #include "app/CollapsingHeader.h"
+#include "app/GenreLookup.h"
 #include "app/ListenStats.h"
 #include "app/LocalLibrary.h"
 #include "app/PageTransition.h"
@@ -12,11 +13,14 @@
 #include "app/Pages.h"
 #include "app/PlaylistTransfer.h"
 #include "app/RuleSources.h"
+#include "audio/KeyNotation.h"
 #include "app/SettingsWidgets.h"
 #include "app/Source.h"
+#include "app/SystemOpen.h"
 #include "core/Dispatcher.h"
 #include "core/I18n.h"
 #include "core/Log.h"
+#include "core/SafeFile.h"
 #include "core/Utf.h"
 #include "gfx/Theme.h"
 #include "player/Player.h"
@@ -28,10 +32,17 @@
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
+#else
+#include "app/WinCompat_linux.h"
+#include "ui/FileDialog.h"
+
+#include <glib.h>   // g_get_user_special_dir
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -50,7 +61,9 @@ using catalog::Image;
 using catalog::Track;
 using gfx::accent;
 using gfx::colors;
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#endif
 using ui::Button;
 using ui::ButtonKind;
 namespace type = gfx::type;
@@ -79,7 +92,7 @@ struct Engine {
     Pool pool;
     struct Memo {
         uint64_t defHash = 0;
-        std::array<uint64_t, 6> revs{};
+        std::array<uint64_t, kDeps> revs{};
         int64_t day = -1;
     };
     std::unordered_map<std::string, Memo> memo;
@@ -111,6 +124,7 @@ struct Job {
     std::optional<HistoryIn> history;
     std::optional<std::unordered_set<std::string>> liked, downloaded;
     std::shared_ptr<const bpm::Store> bpm;
+    std::shared_ptr<const genrelookup::Snapshot> genres;   // the songs' genres (Tür)
     int64_t now = 0, day = 0;
     std::vector<std::pair<std::string, Definition>> defs;
     std::unordered_set<std::string> full, forceFull, resetMemo;
@@ -230,10 +244,17 @@ JobOut runJob(Job j) {
     if (j.downloaded) pool.setDownloaded(std::move(*j.downloaded));
     if (j.bpm) {
         auto store = j.bpm;
-        pool.setBpm([store](const Track& t, const std::wstring& key) { return store->of(t.id, t.videoId, key); });
+        pool.setMusic([store](const Track& t, const std::wstring& key) {
+            const bpm::Music m = store->music(t.id, t.videoId, key);
+            return MusicFacts{m.bpm, m.key, m.keyConfidence, m.energy};
+        });
+    }
+    if (j.genres) {
+        auto g = j.genres;
+        pool.setGenres([g](const Track& t) { return g->ofTrack(t); });
     }
     const auto& songs = pool.songs();
-    std::array<uint64_t, 6> revs{};
+    std::array<uint64_t, kDeps> revs{};
     for (size_t i = 0; i < revs.size(); ++i) revs[i] = pool.revision(static_cast<Dep>(1u << i));
     const Context base{j.now, j.day, {}};
     auto materialize = [&](const Result& r, size_t limit) {
@@ -308,6 +329,7 @@ struct State {
     bool running = false, again = false;
     std::unordered_map<std::string, uint64_t> sent;   // slice id -> fingerprint the engine holds
     uint64_t sentLocalGen = ~0ull, sentLikedFp = 0, sentDownloadedFp = 0, sentBpmRev = ~0ull, sentHistoryFp = 0;
+    uint64_t sentGenreRev = ~0ull;
     bool sentHistorySlice = false;
     size_t sentHistoryTracks = SIZE_MAX;
     int64_t historyAt = 0;
@@ -357,21 +379,19 @@ json listsJson() {
     return {{"v", kFileVersion}, {"lists", a}};
 }
 
-void saveNow() {
+// The lists, written by core/SafeFile (flushed .tmp + rename, the previous file kept as .old). The ticket keeps a
+// worker's save from landing after a newer one (the exit's or an account switch's, written right away).
+void saveNow(bool now = false) {
     auto& s = state();
     s.dirty = false;
     auto text = std::make_shared<std::string>(listsJson().dump(-1, ' ', false, json::error_handler_t::replace));
-    async(Priority::Low, s.life.ref(), [text, file = listsFile()] {
-        auto tmp = file;
-        tmp += L".tmp";
-        {
-            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            f << *text;
-            f.flush();
-            if (!f) return;
-        }
-        MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING);
-    }, [](st::Result<Unit>) {});
+    const uint64_t ticket = safefile::ticket();
+    if (now) {
+        safefile::write(listsFile(), *text, {.ticket = ticket});
+        return;
+    }
+    async(Priority::Low, s.life.ref(), [text, file = listsFile(), ticket] { safefile::write(file, *text, {.ticket = ticket}); },
+          [](st::Result<Unit>) {});
 }
 
 void markDirty() {
@@ -412,11 +432,9 @@ void load() {
     async(
         Priority::Normal, s.life.ref(),
         [file = listsFile()] {
-            std::ifstream f(file, std::ios::binary);
-            if (!f) return std::vector<List>{};
-            std::ostringstream ss;
-            ss << f.rdbuf();
-            return parseLists(json::parse(ss.str(), nullptr, false));
+            // A damaged file is set aside (.corrupt) and the previous copy loaded (core/SafeFile).
+            const auto j = safefile::readJson(file);
+            return j ? parseLists(*j) : std::vector<List>{};
         },
         [](st::Result<std::vector<List>> r) {
             auto& st = state();
@@ -485,6 +503,7 @@ void release() {
     s.sentLocalGen = ~0ull;
     s.sentLikedFp = s.sentDownloadedFp = s.sentHistoryFp = 0;
     s.sentBpmRev = ~0ull;
+    s.sentGenreRev = ~0ull;
     s.sentHistoryTracks = SIZE_MAX;
     s.sentHistorySlice = false;
     s.lastSongs.clear();
@@ -637,6 +656,10 @@ void startJob() {
     if (bpm::revision() != s.sentBpmRev) {
         s.sentBpmRev = bpm::revision();
         j.bpm = bpm::snapshot();
+    }
+    if (genrelookup::revision() != s.sentGenreRev) {
+        s.sentGenreRev = genrelookup::revision();
+        j.genres = genrelookup::snapshot();
     }
     for (auto it = s.sent.begin(); it != s.sent.end();) {
         if (!desired.contains(it->first)) {
@@ -791,6 +814,8 @@ std::wstring fieldLabel(Field f) {
     case Field::Explicit: return tr(L"Açık içerik");
     case Field::Playlist: return tr(L"Çalma listesi");
     case Field::Catalog: return tr(L"Kaynak");
+    case Field::Genre: return tr(L"Tür");
+    case Field::Key: return tr(L"Ton");
     default: return {};
     }
 }
@@ -818,6 +843,7 @@ std::wstring opLabel(Field f, Op o) {
     case Op::No: return tr(L"hayır");
     case Op::In: return f == Field::Playlist ? tr(L"içinde") : tr(L"şudur");
     case Op::NotIn: return f == Field::Playlist ? tr(L"içinde değil") : tr(L"şu değildir");
+    case Op::Compatible: return tr(L"şununla uyumlu");
     default: return {};
     }
 }
@@ -837,6 +863,8 @@ std::wstring sortLabel(SortKey k) {
     case SortKey::Duration: return tr(L"Süre");
     case SortKey::Bpm: return L"BPM";
     case SortKey::Random: return tr(L"Rastgele (her gün yeni)");
+    case SortKey::Key: return tr(L"Ton");
+    case SortKey::Flow: return tr(L"Akıllı sırala (ton, tempo, enerji)");
     default: return {};
     }
 }
@@ -887,8 +915,7 @@ std::wstring describe(const Definition& d) {
 
 void showFileToast(const std::wstring& message, const std::filesystem::path& file) {
     ui::Toasts::show(ctx().window, message, ui::ToastKind::Success, tr(L"Dosyayı göster"), [file] {
-        const std::wstring arg = L"/select,\"" + file.wstring() + L"\"";
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        sysopen::reveal(file.wstring());
     });
 }
 
@@ -904,6 +931,17 @@ void exportDefinition(const std::string& id) {
         const List* l = find(id);
         if (!l) return;
         const Definition def = l->def;
+#ifndef _WIN32
+        ui::filedialog::Options o;
+        o.title = tr(L"Kuralları dışa aktar");
+        o.acceptLabel = tr(L"Dışa aktar");
+        o.fileName = safeFileName(toWide(def.name));
+        o.filters = {{tr(L"ShadeTube kurallı liste (JSON)"), {L"*.json"}}};
+        o.defaultExtension = L"json";
+        if (const char* docs = g_get_user_special_dir(G_USER_DIRECTORY_DOCUMENTS)) o.folder = docs;
+        const std::filesystem::path file = ui::filedialog::save(ctx().window, o);
+        if (file.empty()) return;
+#else
         ComPtr<IFileSaveDialog> dlg;
         if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
         const std::wstring kind = tr(L"ShadeTube kurallı liste (JSON)");
@@ -924,6 +962,7 @@ void exportDefinition(const std::string& id) {
         if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return;
         const std::filesystem::path file = path;
         CoTaskMemFree(path);
+#endif
         std::ofstream f(file, std::ios::binary | std::ios::trunc);
         f << toJson(def).dump(2, ' ', false, json::error_handler_t::replace);
         f.flush();
@@ -956,6 +995,14 @@ Definition starter() {
 
 void importDefinition() {
     Dispatcher::post([] {
+#ifndef _WIN32
+        ui::filedialog::Options o;
+        o.title = tr(L"Kurallı liste dosyası seç");
+        o.filters = {{tr(L"ShadeTube kurallı liste (JSON)"), {L"*.json"}}, {tr(L"Tüm dosyalar"), {L"*"}}};
+        const auto files = ui::filedialog::open(ctx().window, o);
+        if (files.empty()) return;
+        const std::filesystem::path file = files[0];
+#else
         ComPtr<IFileOpenDialog> dlg;
         if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
         FILEOPENDIALOGOPTIONS opts = 0;
@@ -971,6 +1018,7 @@ void importDefinition() {
         if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return;
         const std::filesystem::path file = path;
         CoTaskMemFree(path);
+#endif
         std::ifstream f(file, std::ios::binary);
         std::ostringstream ss;
         ss << f.rdbuf();
@@ -1027,24 +1075,15 @@ void init() {
     ctx().downloads.subscribe(subs.ref(), [] { kick(); });
     listenStats().subscribe(subs.ref(), [] { kick(); });
     bpm::subscribe(subs.ref(), [] { kick(); });
+    genrelookup::subscribe(subs.ref(), [] { kick(); });
     rulesrc::subscribe(subs.ref(), [] { kick(); });
     ctx().housekeepingHooks.push_back([] { tick(); });
     ctx().persistHooks.push_back([] {
-        if (state().dirty) {
-            const std::string text = listsJson().dump(-1, ' ', false, json::error_handler_t::replace);
-            std::ofstream f(listsFile(), std::ios::binary | std::ios::trunc);
-            f << text;
-            state().dirty = false;
-        }
+        if (state().dirty) saveNow(/*now=*/true);
     });
     ctx().accountLeaveHooks.push_back([] {
         auto& st = state();
-        if (st.dirty) {
-            const std::string text = listsJson().dump(-1, ' ', false, json::error_handler_t::replace);
-            std::ofstream f(listsFile(), std::ios::binary | std::ios::trunc);
-            f << text;
-            st.dirty = false;
-        }
+        if (st.dirty) saveNow(/*now=*/true);
         st.life.renew();
         st.running = false;
         st.lists.clear();
@@ -1438,7 +1477,7 @@ std::wstring numberText(double v) {
 constexpr Field kFieldMenu[] = {Field::Title,     Field::Artist,     Field::Album,      Field::Year,     Field::Duration,
                                 Field::Bpm,       Field::Plays,      Field::Skips,      Field::LastPlayed, Field::FirstPlayed,
                                 Field::Added,     Field::LikedAt,    Field::Liked,      Field::Downloaded, Field::LocalFile,
-                                Field::Explicit,  Field::Playlist,   Field::Catalog};
+                                Field::Explicit,  Field::Playlist,   Field::Catalog,    Field::Key,      Field::Genre};
 
 // The playlists a rule can name (what the sidebar lists): Spotify's while signed in, else the local ones.
 std::vector<std::pair<std::string, std::wstring>> playlistChoices() {
@@ -1565,7 +1604,7 @@ private:
                     notify(false);
                 };
             }
-        } else if (t == Type::Set) {
+        } else if (t == Type::Set && !(rule_.field == Field::Key && (o == Op::Known || o == Op::Unknown))) {
             choice_ = add<Button>(ButtonKind::Secondary, choiceLabel());
             choice_->setDropdown(true);
             choice_->onClick = [this] { choiceMenu(); };
@@ -1573,6 +1612,10 @@ private:
     }
 
     std::wstring choiceLabel() const {
+        if (rule_.field == Field::Key) {
+            const int k = audio::key::parse(rule_.text);
+            return k >= 0 ? keyChoiceLabel(k) : std::wstring(tr(L"Ton seç…"));
+        }
         if (rule_.field == Field::Catalog) {
             const auto c = catalogFromName(rule_.text);
             return c ? catalogLabel(*c) : std::wstring(tr(L"Seç…"));
@@ -1634,10 +1677,29 @@ private:
         dropdown(op_, std::move(items));
     }
 
+    // "8A · A min" (the chosen notation first).
+    static std::wstring keyChoiceLabel(int k) {
+        const std::wstring cam = toWide(audio::key::camelot(k)), mus = toWide(audio::key::musical(k));
+        return bpm::camelot() ? cam + L" · " + mus : mus + L" · " + cam;
+    }
+
     void choiceMenu() {
         std::vector<ui::MenuItem> items;
         auto ref = life_.ref();
-        if (rule_.field == Field::Catalog) {
+        if (rule_.field == Field::Key) {   // the wheel in order: 1A 1B 2A 2B ...
+            const int chosen = audio::key::parse(rule_.text);
+            for (int n = 1; n <= 12; ++n)
+                for (const char letter : {'A', 'B'}) {
+                    const int k = audio::key::parse(std::to_string(n) + letter);
+                    ui::MenuItem it{keyChoiceLabel(k), "", L"", [this, ref, k] {
+                                        if (ref.expired()) return;
+                                        rule_.text = audio::key::name(k);
+                                        notify(true);
+                                    }};
+                    it.checked = k == chosen;
+                    items.push_back(std::move(it));
+                }
+        } else if (rule_.field == Field::Catalog) {
             for (Catalog c : {Catalog::Spotify, Catalog::YouTube, Catalog::MusicBrainz, Catalog::Local, Catalog::Other}) {
                 ui::MenuItem it{catalogLabel(c), "", L"", [this, ref, c] {
                                     if (ref.expired()) return;
@@ -1858,7 +1920,7 @@ private:
                 sortTag->setRect({0, 2, st, 40});
                 const float sw = std::max(180.f, sort_->naturalWidth() + 8);
                 sort_->setRect({st + 10, 2, sw, 40});
-                dir_->setVisible(def_.sort != SortKey::Random);
+                dir_->setVisible(def_.sort != SortKey::Random && def_.sort != SortKey::Flow);
                 float x = st + 10 + sw + 12;
                 dir_->setRect({x, 2, dir_->naturalWidth(), 40});
                 x += dir_->naturalWidth() + 32;
@@ -2019,14 +2081,22 @@ private:
 
     void sortMenu() {
         std::vector<ui::MenuItem> items;
-        for (int k = 0; k < static_cast<int>(SortKey::Count); ++k) {
-            const auto key = static_cast<SortKey>(k);
+        std::vector<SortKey> keys;   // Key beside BPM; the orders that aren't a value (Random, Flow) after a line
+        for (int k = 0; k < static_cast<int>(SortKey::Count); ++k)
+            if (const auto key = static_cast<SortKey>(k); key != SortKey::Random && key != SortKey::Flow && key != SortKey::Key) {
+                keys.push_back(key);
+                if (key == SortKey::Bpm) keys.push_back(SortKey::Key);
+            }
+        keys.push_back(SortKey::Random);
+        keys.push_back(SortKey::Flow);
+        for (const SortKey key : keys) {
             if (key == SortKey::Random) items.push_back(ui::MenuItem::sep());
             ui::MenuItem it{sortLabel(key), "", L"", [this, key, ref = life_.ref()] {
                                 if (ref.expired()) return;
                                 def_.sort = key;
-                                // Times and counts start with the newest / most, texts from A.
-                                def_.descending = !(key == SortKey::Title || key == SortKey::Artist || key == SortKey::Album);
+                                // Times and counts start with the newest / most, texts (and the wheel) from A / 1A.
+                                def_.descending = !(key == SortKey::Title || key == SortKey::Artist || key == SortKey::Album ||
+                                                    key == SortKey::Key);
                                 sort_->setLabel(sortLabel(key));
                                 dir_->select(def_.descending ? 0 : 1);
                                 sort_->parent()->requestLayout();

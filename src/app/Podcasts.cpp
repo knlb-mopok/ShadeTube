@@ -2,11 +2,23 @@
 #include "app/Podcasts.h"
 
 #include "core/Http.h"
+#include "core/FileName.h"
 #include "core/Log.h"
+#include "core/Proxy.h"
+#include "core/SafeFile.h"
 #include "core/Utf.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
+#else
+// Linux: the media transport over libcurl (core/Http prepareCurl: the shared pool and the proxy); Sleep / DWORD.
+#include "app/WinCompat_linux.h"
+
+#include <curl/curl.h>
+
+#include <cstring>
+#endif
 
 #include <YoutubeExplode/Exceptions.hpp>
 
@@ -22,7 +34,9 @@
 #include <sstream>
 #include <unordered_set>
 
+#ifdef _WIN32
 #pragma comment(lib, "winhttp.lib")
+#endif
 
 namespace st::app::podcast {
 
@@ -35,6 +49,10 @@ namespace {
 // ---- small string helpers -------------------------------------------------------------------------------------------
 
 bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+#ifndef _WIN32
+long long _atoi64(const char* s) { return std::strtoll(s, nullptr, 10); }   // MSVC's CRT name
+#endif
 
 std::string trim(std::string_view s) {
     size_t b = 0, e = s.size();
@@ -249,13 +267,27 @@ bool validUtf8(std::string_view s) {
     return true;
 }
 
-std::string fromCodePage(std::string_view s, UINT codePage) {
-    if (s.empty()) return {};
-    const int wn = MultiByteToWideChar(codePage, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(std::max(0, wn)), L'\0');
-    if (wn > 0) MultiByteToWideChar(codePage, 0, s.data(), static_cast<int>(s.size()), w.data(), wn);
-    return toUtf8(w);
+#ifndef _WIN32
+// Linux: wchar_t holds UTF-32, so text read as UTF-16 units gets its surrogate pairs joined (an unpaired one stays and
+// becomes U+FFFD in toUtf8, as it does on Windows).
+std::wstring joinSurrogates(const std::wstring& w) {
+    std::wstring out;
+    out.reserve(w.size());
+    for (size_t i = 0; i < w.size(); ++i) {
+        const auto c = static_cast<uint32_t>(w[i]);
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < w.size()) {
+            const auto d = static_cast<uint32_t>(w[i + 1]);
+            if (d >= 0xDC00 && d <= 0xDFFF) {
+                out.push_back(static_cast<wchar_t>(0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00)));
+                ++i;
+                continue;
+            }
+        }
+        out.push_back(w[i]);
+    }
+    return out;
 }
+#endif
 
 // The document as UTF-8: BOMs removed, UTF-16 converted, and bytes that aren't valid UTF-8 read as Windows-1252 (what
 // feeds declaring ISO-8859-1 / windows-1252 really contain). A declaration of Latin-1 over valid UTF-8 is a mistake
@@ -273,6 +305,9 @@ std::string documentUtf8(std::string_view doc) {
                 const auto hi = static_cast<unsigned char>(doc[2 + i * 2 + (b0 == 0xFF ? 1 : 0)]);
                 w[i] = static_cast<wchar_t>(lo | (hi << 8));
             }
+#ifndef _WIN32
+            w = joinSurrogates(w);
+#endif
             return toUtf8(w);
         }
     }
@@ -912,6 +947,14 @@ Show parseFeed(std::string_view xml, const std::string& feedUrl) {
         e.season = std::max(0, std::atoi(item.childText("itunes:season").c_str()));
         e.number = std::max(0, std::atoi(item.childText("itunes:episode").c_str()));
         e.explicitContent = truthy(item.childText("itunes:explicit"));
+        for (const auto& c : item.children) {
+            if (c.name == "podcast:chapters" && e.chaptersUrl.empty()) {
+                if (std::string url = trim(c.attr("url")); isHttpUrl(url)) e.chaptersUrl = std::move(url);
+            } else if (c.name == "podcast:transcript" && e.transcripts.size() < 4) {
+                TranscriptLink t{trim(c.attr("url")), asciiLower(trim(c.attr("type"))), asciiLower(trim(c.attr("language")))};
+                if (isHttpUrl(t.url) && t.url.size() < 2048) e.transcripts.push_back(std::move(t));
+            }
+        }
         show.episodes.push_back(std::move(e));
         if (show.episodes.size() >= kMaxEpisodes) break;
     }
@@ -1057,7 +1100,7 @@ std::vector<std::wstring> matchWords(std::string_view text) {
     return kept.empty() ? all : kept;
 }
 
-std::wstring joined(const std::vector<std::wstring>& words) {
+[[maybe_unused]] std::wstring joined(const std::vector<std::wstring>& words) {
     std::wstring s;
     for (const auto& w : words) s += (s.empty() ? L"" : L" ") + w;
     return s;
@@ -1156,6 +1199,17 @@ json toJson(const Episode& e) {
     if (e.season > 0) j["season"] = e.season;
     if (e.number > 0) j["ep"] = e.number;
     if (e.explicitContent) j["explicit"] = true;
+    if (!e.chaptersUrl.empty()) j["chapters"] = e.chaptersUrl;
+    if (!e.transcripts.empty()) {
+        json list = json::array();
+        for (const auto& t : e.transcripts) {
+            json o = {{"url", t.url}};
+            if (!t.type.empty()) o["type"] = t.type;
+            if (!t.language.empty()) o["lang"] = t.language;
+            list.push_back(std::move(o));
+        }
+        j["transcripts"] = std::move(list);
+    }
     return j;
 }
 
@@ -1177,6 +1231,13 @@ Episode episodeFromJson(const json& j) {
     e.season = static_cast<int>(std::clamp<int64_t>(num64(j, "season"), 0, 100000));
     e.number = static_cast<int>(std::clamp<int64_t>(num64(j, "ep"), 0, 1000000));
     e.explicitContent = flag(j, "explicit");
+    if (std::string c = str(j, "chapters"); isHttpUrl(c)) e.chaptersUrl = std::move(c);
+    if (const auto it = j.find("transcripts"); it != j.end() && it->is_array())
+        for (const auto& o : *it) {
+            if (!o.is_object() || e.transcripts.size() >= 4) continue;
+            TranscriptLink t{str(o, "url"), str(o, "type"), str(o, "lang")};
+            if (isHttpUrl(t.url)) e.transcripts.push_back(std::move(t));
+        }
     if (e.guid.empty() || e.feedUrl.empty() || !isHttpUrl(e.url)) throw PodcastError("episode: missing guid / feed / url");
     if (!isHttpUrl(e.image)) e.image.clear();
     return e;
@@ -1287,27 +1348,7 @@ std::string mimeFor(const Episode& e) {
     return {};
 }
 
-std::wstring sanitizeFileName(std::string_view name, size_t maxChars) {
-    std::wstring w = toWide(oneLine(name));
-    for (auto& c : w)
-        if (c < 32 || wcschr(L"\\/:*?\"<>|", c)) c = L'_';
-    if (w.size() > maxChars) w.resize(maxChars);
-    while (!w.empty() && (w.back() == L' ' || w.back() == L'.')) w.pop_back();
-    while (!w.empty() && w.front() == L' ') w.erase(w.begin());
-    // Names Windows reserves for devices ("CON", "NUL.mp3", "COM1"...).
-    std::wstring base = w.substr(0, w.find(L'.'));
-    for (auto& c : base) c = static_cast<wchar_t>(towupper(c));
-    static const wchar_t* kReserved[] = {L"CON", L"PRN", L"AUX", L"NUL", L"COM1", L"COM2", L"COM3", L"COM4", L"COM5", L"COM6",
-                                         L"COM7", L"COM8", L"COM9", L"LPT1", L"LPT2", L"LPT3", L"LPT4", L"LPT5", L"LPT6",
-                                         L"LPT7", L"LPT8", L"LPT9"};
-    for (const wchar_t* r : kReserved)
-        if (base == r) {
-            w = L"_" + w;
-            break;
-        }
-    if (w.empty()) w = L"_";
-    return w;
-}
+std::wstring sanitizeFileName(std::string_view name, size_t maxChars) { return st::sanitizeFileName(name, maxChars); }
 
 fs::path downloadPath(const fs::path& root, const Episode& e) {
     std::string ext;
@@ -1345,6 +1386,7 @@ fs::path downloadPath(const fs::path& root, const Episode& e) {
 
 namespace {
 
+#ifdef _WIN32
 struct Handle {
     HINTERNET h = nullptr;
     Handle() = default;
@@ -1392,57 +1434,272 @@ std::string mediaType(std::wstring raw) {
     return trim(t);
 }
 
-Response openGet(HINTERNET session, const std::string& url, const std::wstring& headers) {
+// A GET of `firstUrl`. Podcast hosts chain analytics redirects, now and then from https to plain http: all are followed.
+// With `allow` (a feed's URL that may not reach the local network) they are followed here, and each target must pass
+// it before a request goes to it, the first URL too (WinHTTP's own following let a public enclosure redirect into the
+// user's network, checked only once the request had been made); without it WinHTTP follows them.
+Response openGet(HINTERNET session, const std::string& firstUrl, const std::wstring& headers,
+                 const std::function<bool(const std::string&)>& allow) {
     if (!session) throw PodcastError("WinHTTP unavailable");
-    const std::wstring wide = toWide(url);
-    URL_COMPONENTS parts{};
-    parts.dwStructSize = sizeof parts;
-    parts.dwHostNameLength = static_cast<DWORD>(-1);
-    parts.dwUrlPathLength = static_cast<DWORD>(-1);
-    parts.dwExtraInfoLength = static_cast<DWORD>(-1);
-    if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts) || !parts.lpszHostName) throw PodcastError("invalid URL");
-    const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
-    std::wstring path = parts.lpszUrlPath ? std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength) : L"/";
-    if (parts.lpszExtraInfo) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-    if (path.empty()) path = L"/";
-    Response r;
-    r.con = Handle(WinHttpConnect(session, host.c_str(), parts.nPort, 0));
-    if (!r.con) throw winHttpError("connect");
-    r.req = Handle(WinHttpOpenRequest(r.con, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                      parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
-    if (!r.req) throw winHttpError("open");
-    WinHttpSetTimeouts(r.req, 10'000, 10'000, 15'000, 20'000);
-    DWORD features = WINHTTP_DISABLE_COOKIES;
-    WinHttpSetOption(r.req, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof features);
-    // Podcast hosts chain analytics redirects, now and then from https to plain http.
-    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(r.req, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy);
-    if (!WinHttpSendRequest(r.req, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
-                            headers.empty() ? 0 : static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
-        throw winHttpError("send");
-    if (!WinHttpReceiveResponse(r.req, nullptr)) throw winHttpError("receive");
-    DWORD status = 0, size = sizeof status;
-    WinHttpQueryHeaders(r.req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
-                        WINHTTP_NO_HEADER_INDEX);
-    r.status = static_cast<int>(status);
-    DWORD urlSize = 0;
-    WinHttpQueryOption(r.req, WINHTTP_OPTION_URL, nullptr, &urlSize);
-    if (urlSize > 0) {
-        std::wstring finalUrl(urlSize / sizeof(wchar_t), L'\0');
-        if (WinHttpQueryOption(r.req, WINHTTP_OPTION_URL, finalUrl.data(), &urlSize)) {
-            finalUrl.resize(wcsnlen(finalUrl.c_str(), finalUrl.size()));
-            r.finalUrl = toUtf8(finalUrl);
+    std::string url = firstUrl;
+    for (int hop = 0;; ++hop) {
+        if (allow && !allow(url)) throw PodcastError(hop == 0 ? "an address on the local network" : "redirected to the local network");
+        const std::wstring wide = toWide(url);
+        URL_COMPONENTS parts{};
+        parts.dwStructSize = sizeof parts;
+        parts.dwHostNameLength = static_cast<DWORD>(-1);
+        parts.dwUrlPathLength = static_cast<DWORD>(-1);
+        parts.dwExtraInfoLength = static_cast<DWORD>(-1);
+        if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts) || !parts.lpszHostName) throw PodcastError("invalid URL");
+        const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        std::wstring path = parts.lpszUrlPath ? std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength) : L"/";
+        if (parts.lpszExtraInfo) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+        if (path.empty()) path = L"/";
+        Response r;
+        r.con = Handle(WinHttpConnect(session, host.c_str(), parts.nPort, 0));
+        if (!r.con) throw winHttpError("connect");
+        r.req = Handle(WinHttpOpenRequest(r.con, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                          parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
+        if (!r.req) throw winHttpError("open");
+        WinHttpSetTimeouts(r.req, 10'000, 10'000, 15'000, 20'000);
+        DWORD features = WINHTTP_DISABLE_COOKIES;
+        WinHttpSetOption(r.req, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof features);
+        DWORD policy = allow ? WINHTTP_OPTION_REDIRECT_POLICY_NEVER : WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(r.req, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy);
+        if (!WinHttpSendRequest(r.req, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
+                                headers.empty() ? 0 : static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
+            throw winHttpError("send");
+        if (!WinHttpReceiveResponse(r.req, nullptr)) throw winHttpError("receive");
+        DWORD status = 0, size = sizeof status;
+        WinHttpQueryHeaders(r.req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
+                            WINHTTP_NO_HEADER_INDEX);
+        r.status = static_cast<int>(status);
+        if (allow && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
+            if (std::string next = http::resolveUrl(url, toUtf8(header(r.req, WINHTTP_QUERY_LOCATION))); !next.empty()) {
+                if (hop >= http::kMaxRedirects) throw PodcastError("too many redirects");
+                url = std::move(next);
+                continue;
+            }
+        }
+        DWORD urlSize = 0;
+        WinHttpQueryOption(r.req, WINHTTP_OPTION_URL, nullptr, &urlSize);
+        if (urlSize > 0) {
+            std::wstring finalUrl(urlSize / sizeof(wchar_t), L'\0');
+            if (WinHttpQueryOption(r.req, WINHTTP_OPTION_URL, finalUrl.data(), &urlSize)) {
+                finalUrl.resize(wcsnlen(finalUrl.c_str(), finalUrl.size()));
+                r.finalUrl = toUtf8(finalUrl);
+            }
+        }
+        if (r.finalUrl.empty()) r.finalUrl = url;
+        r.contentType = mediaType(header(r.req, WINHTTP_QUERY_CONTENT_TYPE));
+        if (const std::wstring len = header(r.req, WINHTTP_QUERY_CONTENT_LENGTH); !len.empty()) r.contentLength = _wtoi64(len.c_str());
+        if (const std::wstring range = header(r.req, WINHTTP_QUERY_CONTENT_RANGE); !range.empty()) {
+            const size_t slash = range.rfind(L'/');
+            if (slash != std::wstring::npos && slash + 1 < range.size() && range[slash + 1] != L'*') r.rangeTotal = _wtoi64(range.c_str() + slash + 1);
+        }
+        return r;
+    }
+}
+
+// Up to `n` bytes of the body; 0 at its end.
+size_t readSome(Response& r, char* buf, size_t n) {
+    DWORD available = 0;
+    if (!WinHttpQueryDataAvailable(r.req, &available)) throw winHttpError("read");
+    if (available == 0) return 0;
+    DWORD got = 0;
+    if (!WinHttpReadData(r.req, buf, static_cast<DWORD>(std::min<size_t>(available, n)), &got)) throw winHttpError("read");
+    return got;
+}
+#else
+// Linux: one GET through libcurl with WinHTTP's contract above. A curl multi handle drives the transfer so the body can
+// be pulled piece by piece like WinHttpQueryDataAvailable / WinHttpReadData: readSome() runs it until data is there or
+// it ended. Connect within 10 s, then no 20 s without a byte (WinHTTP's timeouts); no cookies (none are kept), raw
+// bodies (no Accept-Encoding, as WinHTTP sent none here).
+struct Request {
+    CURL* easy = nullptr;
+    CURLM* multi = nullptr;
+    curl_slist* headers = nullptr;
+    std::string buffer;              // received, not read yet (from `offset`)
+    size_t offset = 0;
+    bool done = false;
+    CURLcode result = CURLE_OK;
+    bool headersDone = false;        // the final response's headers are in
+    bool follow = false;             // libcurl follows redirects itself
+    bool hasLocation = false;        // the response being read has a Location
+    std::string contentType, contentLength, contentRange, location;
+    char errorBuffer[CURL_ERROR_SIZE] = {};
+
+    Request() = default;
+    Request(const Request&) = delete;
+    Request& operator=(const Request&) = delete;
+    ~Request() {
+        if (multi && easy) curl_multi_remove_handle(multi, easy);
+        if (easy) curl_easy_cleanup(easy);
+        if (multi) curl_multi_cleanup(multi);
+        if (headers) curl_slist_free_all(headers);
+    }
+
+    std::string error(const char* what) const {
+        if (result == CURLE_OPERATION_TIMEDOUT) return std::format("{} failed (timed out)", what);
+        return std::format("{} failed (curl {}: {})", what, static_cast<int>(result), *errorBuffer ? errorBuffer : curl_easy_strerror(result));
+    }
+
+    // Runs the transfer until there is unread data, the final headers are in (`untilHeaders`) or it ended.
+    void pump(bool untilHeaders) {
+        while (!done && offset >= buffer.size() && !(untilHeaders && headersDone)) {
+            int running = 0;
+            if (curl_multi_perform(multi, &running) != CURLM_OK) {
+                done = true;
+                result = CURLE_RECV_ERROR;
+                break;
+            }
+            int left = 0;
+            while (CURLMsg* msg = curl_multi_info_read(multi, &left)) {
+                if (msg->msg != CURLMSG_DONE) continue;
+                done = true;
+                result = msg->data.result;
+                proxy::reportCurl(easy, static_cast<int>(result));
+            }
+            if (done || offset < buffer.size() || (untilHeaders && headersDone)) break;
+            curl_multi_poll(multi, nullptr, 0, 1000, nullptr);
         }
     }
-    if (r.finalUrl.empty()) r.finalUrl = url;
-    r.contentType = mediaType(header(r.req, WINHTTP_QUERY_CONTENT_TYPE));
-    if (const std::wstring len = header(r.req, WINHTTP_QUERY_CONTENT_LENGTH); !len.empty()) r.contentLength = _wtoi64(len.c_str());
-    if (const std::wstring range = header(r.req, WINHTTP_QUERY_CONTENT_RANGE); !range.empty()) {
-        const size_t slash = range.rfind(L'/');
-        if (slash != std::wstring::npos && slash + 1 < range.size() && range[slash + 1] != L'*') r.rangeTotal = _wtoi64(range.c_str() + slash + 1);
+
+    static size_t onBody(char* data, size_t size, size_t count, void* user) {
+        auto* q = static_cast<Request*>(user);
+        if (q->offset >= q->buffer.size()) {
+            q->buffer.clear();
+            q->offset = 0;
+        }
+        q->buffer.append(data, size * count);
+        return size * count;
     }
-    return r;
+
+    static size_t onHeader(char* data, size_t size, size_t count, void* user) {
+        auto* q = static_cast<Request*>(user);
+        std::string_view line(data, size * count);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.remove_suffix(1);
+        if (line.starts_with("HTTP/")) {   // a new response (a redirect's, 100 Continue): its headers start here
+            q->contentType.clear();
+            q->contentLength.clear();
+            q->contentRange.clear();
+            q->location.clear();
+            q->hasLocation = false;
+            return size * count;
+        }
+        if (line.empty()) {   // the end of a response's headers: the final one unless libcurl goes on
+            long status = 0;
+            curl_easy_getinfo(q->easy, CURLINFO_RESPONSE_CODE, &status);
+            const bool redirect = status >= 300 && status < 400 && q->hasLocation;
+            if (status >= 200 && !(q->follow && redirect)) q->headersDone = true;
+            return size * count;
+        }
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos) return size * count;
+        const std::string name = asciiLower(std::string(line.substr(0, colon)));
+        std::string value = trim(line.substr(colon + 1));
+        if (name == "content-type") q->contentType = std::move(value);
+        else if (name == "content-length") q->contentLength = std::move(value);
+        else if (name == "content-range") q->contentRange = std::move(value);
+        else if (name == "location") {
+            q->location = std::move(value);
+            q->hasLocation = true;
+        }
+        return size * count;
+    }
+};
+
+struct Response {
+    std::unique_ptr<Request> req;
+    int status = 0;
+    std::string finalUrl;
+    std::string contentType;        // lower case, without parameters
+    int64_t contentLength = -1;     // -1 = unknown
+    int64_t rangeTotal = -1;        // "Content-Range: bytes a-b/total" (-1 = none / unknown)
+};
+
+std::string mediaType(std::wstring raw) {
+    std::string t = asciiLower(toUtf8(raw));
+    if (const size_t semi = t.find(';'); semi != std::string::npos) t.resize(semi);
+    return trim(t);
 }
+
+// A GET of `firstUrl`; redirects as in the Windows openGet (checked hop by hop here with `allow`, else libcurl follows).
+Response openGet(const std::string& userAgent, const std::string& firstUrl, const std::wstring& headers,
+                 const std::function<bool(const std::string&)>& allow) {
+    std::string url = firstUrl;
+    for (int hop = 0;; ++hop) {
+        if (allow && !allow(url)) throw PodcastError(hop == 0 ? "an address on the local network" : "redirected to the local network");
+        const std::string lower = asciiLower(url.substr(0, 8));
+        if (lower.rfind("http://", 0) != 0 && lower.rfind("https://", 0) != 0) throw PodcastError("invalid URL");
+        Response r;
+        r.req = std::make_unique<Request>();
+        Request& q = *r.req;
+        q.easy = curl_easy_init();
+        q.multi = curl_multi_init();
+        if (!q.easy || !q.multi) throw PodcastError("libcurl unavailable");
+        q.follow = !allow;
+        http::prepareCurl(q.easy, url);
+        curl_easy_setopt(q.easy, CURLOPT_HTTPGET, 1L);
+        curl_easy_setopt(q.easy, CURLOPT_USERAGENT, userAgent.c_str());
+        curl_easy_setopt(q.easy, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(q.easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(q.easy, CURLOPT_LOW_SPEED_TIME, 20L);
+        curl_easy_setopt(q.easy, CURLOPT_FOLLOWLOCATION, q.follow ? 1L : 0L);
+        curl_easy_setopt(q.easy, CURLOPT_MAXREDIRS, static_cast<long>(http::kMaxRedirects));
+        curl_easy_setopt(q.easy, CURLOPT_WRITEFUNCTION, &Request::onBody);
+        curl_easy_setopt(q.easy, CURLOPT_WRITEDATA, &q);
+        curl_easy_setopt(q.easy, CURLOPT_HEADERFUNCTION, &Request::onHeader);
+        curl_easy_setopt(q.easy, CURLOPT_HEADERDATA, &q);
+        curl_easy_setopt(q.easy, CURLOPT_ERRORBUFFER, q.errorBuffer);
+        for (size_t at = 0; at < headers.size();) {   // "Name: value\r\n..." as WinHTTP takes them
+            size_t end = headers.find(L"\r\n", at);
+            if (end == std::wstring::npos) end = headers.size();
+            if (end > at) q.headers = curl_slist_append(q.headers, toUtf8(headers.substr(at, end - at)).c_str());
+            at = end + 2;
+        }
+        if (q.headers) curl_easy_setopt(q.easy, CURLOPT_HTTPHEADER, q.headers);
+        if (curl_multi_add_handle(q.multi, q.easy) != CURLM_OK) throw PodcastError("libcurl unavailable");
+        q.pump(true);
+        long status = 0;
+        curl_easy_getinfo(q.easy, CURLINFO_RESPONSE_CODE, &status);
+        if (!q.headersDone && (q.result != CURLE_OK || status == 0)) throw PodcastError(q.error("receive"));
+        r.status = static_cast<int>(status);
+        if (allow && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
+            if (std::string next = http::resolveUrl(url, q.location); !next.empty()) {
+                if (hop >= http::kMaxRedirects) throw PodcastError("too many redirects");
+                url = std::move(next);
+                continue;
+            }
+        }
+        if (const char* effective = nullptr; curl_easy_getinfo(q.easy, CURLINFO_EFFECTIVE_URL, &effective) == CURLE_OK && effective)
+            r.finalUrl = effective;
+        if (r.finalUrl.empty()) r.finalUrl = url;
+        r.contentType = mediaType(toWide(q.contentType));
+        if (!q.contentLength.empty()) r.contentLength = std::strtoll(q.contentLength.c_str(), nullptr, 10);
+        if (const std::string& range = q.contentRange; !range.empty()) {
+            const size_t slash = range.rfind('/');
+            if (slash != std::string::npos && slash + 1 < range.size() && range[slash + 1] != '*')
+                r.rangeTotal = std::strtoll(range.c_str() + slash + 1, nullptr, 10);
+        }
+        return r;
+    }
+}
+
+// Up to `n` bytes of the body; 0 at its end.
+size_t readSome(Response& r, char* buf, size_t n) {
+    Request& q = *r.req;
+    q.pump(false);
+    if (q.offset >= q.buffer.size()) {
+        if (q.result != CURLE_OK) throw PodcastError(q.error("read"));
+        return 0;
+    }
+    const size_t got = std::min(n, q.buffer.size() - q.offset);
+    std::memcpy(buf, q.buffer.data() + q.offset, got);
+    q.offset += got;
+    return got;
+}
+#endif
 
 bool htmlPage(const std::string& contentType) { return contentType == "text/html" || contentType == "application/xhtml+xml"; }
 
@@ -1474,9 +1731,19 @@ struct Client::Impl {
         Clock::time_point at;
     };
     std::unordered_map<std::string, Entry> cache;
-    HINTERNET session = nullptr;
+#ifdef _WIN32
+    HINTERNET sessions[3] = {};     // one per kind of the app-wide proxy setting (core/Proxy)
+#endif
     std::mutex politeMu;            // findFeed's request slots
     Clock::time_point nextPolite{};
+    // Where a call without `allowLocal` may send requests (the URL and every redirect hop); tests replace it.
+    std::function<bool(const std::string&)> publicUrl = [](const std::string& url) { return http::publicUrl(url); };
+
+    std::function<bool(const std::string&)> urlCheck(bool allowLocal) const {
+        if (allowLocal) return {};
+        std::lock_guard lock(mu);
+        return publicUrl;
+    }
 
     bool cached(const std::string& url) {
         std::lock_guard lock(mu);
@@ -1499,19 +1766,25 @@ struct Client::Impl {
         ct.throwIfCancellationRequested();
     }
 
+#ifdef _WIN32
     ~Impl() {
-        if (session) WinHttpCloseHandle(session);
+        for (HINTERNET s : sessions)
+            if (s) WinHttpCloseHandle(s);
     }
     HINTERNET mediaSession() {
+        const auto kind = proxy::sessionKind();
         std::lock_guard lock(mu);
-        if (!session) {
-            const std::wstring ua = toWide(userAgent);
-            session = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-            if (!session)
-                session = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        }
-        return session;
+        HINTERNET& s = sessions[static_cast<int>(kind)];
+        if (!s) s = static_cast<HINTERNET>(proxy::openSession(toWide(userAgent).c_str(), 0, kind));
+        return s;
     }
+#else
+    // Linux: a transfer per request on core/Http's shared pool, with the proxy setting of the moment.
+    std::string mediaSession() {
+        std::lock_guard lock(mu);
+        return userAgent;
+    }
+#endif
 };
 
 Client& Client::shared() {
@@ -1527,9 +1800,19 @@ void Client::setUserAgent(std::string userAgent) {
     impl_->userAgent = std::move(userAgent);
 }
 
+std::string Client::userAgent() const {
+    std::lock_guard lock(impl_->mu);
+    return impl_->userAgent;
+}
+
 void Client::setCacheDir(fs::path dir) {
     std::lock_guard lock(impl_->mu);
     impl_->cacheDir = std::move(dir);
+}
+
+void Client::setPublicUrlCheck(std::function<bool(const std::string& url)> isPublic) {
+    std::lock_guard lock(impl_->mu);
+    impl_->publicUrl = isPublic ? std::move(isPublic) : [](const std::string& url) { return http::publicUrl(url); };
 }
 
 void Client::clearCache() {
@@ -1544,13 +1827,16 @@ std::string Client::get(const std::string& url, size_t maxBytes, bool allowLocal
             return it->second.body;
     }
     if (!isHttpUrl(url)) throw PodcastError("not an http(s) address");
-    if (!allowLocal && http::isLocalUrl(url, true)) throw PodcastError("an address on the local network");
     ct.throwIfCancellationRequested();
     http::HttpResponse r;
     try {
-        r = http::getLimited(url, {maxBytes, std::chrono::duration_cast<std::chrono::milliseconds>(kRequestTimeout), {}}, ct);
+        // Without `allowLocal`, neither the URL nor a redirect may lead into the local network (checked per hop).
+        r = http::getLimited(url, {maxBytes, std::chrono::duration_cast<std::chrono::milliseconds>(kRequestTimeout), {},
+                                   impl_->urlCheck(allowLocal)}, ct);
     } catch (const YoutubeExplode::Exceptions::OperationCanceledException&) {
         throw;
+    } catch (const http::RefusedUrl& e) {
+        throw PodcastError(std::format("an address on the local network ({})", e.what()));
     } catch (const std::exception& e) {
         throw PodcastError(e.what());
     }
@@ -1665,27 +1951,18 @@ Show Client::feed(const std::string& feedUrl, bool refresh, bool allowLocal, con
     const std::string body = get(feedUrl, kFeedMax, allowLocal, ct, false);
     ct.throwIfCancellationRequested();
     Show show = parseFeed(body, feedUrl);
-    if (!file.empty()) {
-        std::error_code ec;
-        fs::create_directories(file.parent_path(), ec);
-        auto tmp = file;
-        tmp += L".tmp";
-        {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            out << json{{"version", 1}, {"show", toJson(show)}}.dump(-1, ' ', false, json::error_handler_t::replace);
-        }
-        if (!MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) fs::remove(tmp, ec);
-    }
+    if (!file.empty())   // a cache (fetched again when lost): no .old copy
+        safefile::write(file, json{{"version", 1}, {"show", toJson(show)}}.dump(-1, ' ', false, json::error_handler_t::replace),
+                        {.keepOld = false});
     return show;
 }
 
 Client::Media Client::resolveMedia(const std::string& url, bool allowLocal, const CancellationToken& ct) {
     if (!isHttpUrl(url)) throw PodcastError("not an http(s) address");
-    if (!allowLocal && http::isLocalUrl(url, true)) throw PodcastError("an address on the local network");
     ct.throwIfCancellationRequested();
-    Response r = openGet(impl_->mediaSession(), url, L"Range: bytes=0-1\r\n");
+    // Without `allowLocal` every hop is checked before a request goes to it (openGet).
+    Response r = openGet(impl_->mediaSession(), url, L"Range: bytes=0-1\r\n", impl_->urlCheck(allowLocal));
     ct.throwIfCancellationRequested();
-    if (!allowLocal && r.finalUrl != url && http::isLocalUrl(r.finalUrl, true)) throw PodcastError("redirected to the local network");
     if (r.status >= 400 && r.status != 416) throw PodcastError(std::format("HTTP {}", r.status));
     if (htmlPage(r.contentType)) throw PodcastError("a web page, not audio");
     Media m;
@@ -1694,6 +1971,30 @@ Client::Media Client::resolveMedia(const std::string& url, bool allowLocal, cons
     if (r.status == 206 && r.rangeTotal > 0) m.length = r.rangeTotal;
     else if (r.status == 200 && r.contentLength > 0) m.length = r.contentLength;
     return m;
+}
+
+std::string Client::fetchText(const std::string& url, size_t maxBytes, const CancellationToken& ct) {
+    return get(url, maxBytes, false, ct, false);
+}
+
+std::string Client::fetchHead(const std::string& url, size_t bytes, bool allowLocal, const CancellationToken& ct) {
+    if (!isHttpUrl(url)) throw PodcastError("not an http(s) address");
+    if (bytes == 0) return {};
+    ct.throwIfCancellationRequested();
+    // Without `allowLocal` every hop is checked before a request goes to it (openGet).
+    Response r = openGet(impl_->mediaSession(), url, std::format(L"Range: bytes=0-{}\r\n", bytes - 1), impl_->urlCheck(allowLocal));
+    if (r.status != 200 && r.status != 206) throw PodcastError(std::format("HTTP {}", r.status));
+    if (htmlPage(r.contentType)) throw PodcastError("a web page, not audio");
+    std::string out;
+    out.reserve(std::min<size_t>(bytes, 4u << 20));
+    std::vector<char> buf(64 * 1024);
+    while (out.size() < bytes) {
+        ct.throwIfCancellationRequested();
+        const size_t got = readSome(r, buf.data(), std::min(buf.size(), bytes - out.size()));
+        if (got == 0) break;
+        out.append(buf.data(), got);
+    }
+    return out;
 }
 
 int64_t Client::download(const std::string& url, const fs::path& target, bool allowLocal,
@@ -1710,18 +2011,21 @@ int64_t Client::download(const std::string& url, const fs::path& target, bool al
         have = 0;
     }
     auto finish = [&](int64_t size) {
-        if (!MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            throw PodcastError(std::format("could not move the file into place (error {})", GetLastError()));
+        if (!safefile::replace(part, target))
+            throw PodcastError(std::format("could not move the file into place (error {})", safefile::lastError()));
         return size;
     };
     if (media.length > 0 && have == media.length) return finish(have);
 
-    const HINTERNET session = impl_->mediaSession();
-    Response r = openGet(session, media.url, have > 0 ? std::format(L"Range: bytes={}-\r\n", have) : std::wstring());
+    const uint64_t proxyGeneration = proxy::generation();
+    const auto session = impl_->mediaSession();
+    // The resolved URL may redirect again now (its server decides): the same per-hop check.
+    const auto check = impl_->urlCheck(allowLocal);
+    Response r = openGet(session, media.url, have > 0 ? std::format(L"Range: bytes={}-\r\n", have) : std::wstring(), check);
     if (r.status == 416 && have > 0) {   // the server doesn't know that range any more: start over
         fs::remove(part, ec);
         have = 0;
-        r = openGet(session, media.url, {});
+        r = openGet(session, media.url, {}, check);
     }
     if (r.status == 200) have = 0;
     else if (r.status != 206) throw PodcastError(std::format("HTTP {}", r.status));
@@ -1729,7 +2033,11 @@ int64_t Client::download(const std::string& url, const fs::path& target, bool al
     const int64_t total = media.length > 0 ? media.length : r.contentLength >= 0 ? have + r.contentLength : 0;
     if (total > kMaxDownload) throw PodcastError("file too large");
 
+#ifdef _WIN32
     FILE* f = _wfopen(part.c_str(), have > 0 ? L"ab" : L"wb");
+#else
+    FILE* f = std::fopen(part.c_str(), have > 0 ? "ab" : "wb");
+#endif
     if (!f) throw PodcastError("could not create the file");
     int64_t done = have;
     int64_t reported = -1;
@@ -1737,14 +2045,12 @@ int64_t Client::download(const std::string& url, const fs::path& target, bool al
     try {
         for (;;) {
             if (cancel.load()) throw PodcastError("canceled");
-            DWORD available = 0;
-            if (!WinHttpQueryDataAvailable(r.req, &available)) throw winHttpError("read");
-            if (available == 0) break;
-            DWORD got = 0;
-            if (!WinHttpReadData(r.req, buf.data(), std::min<DWORD>(available, static_cast<DWORD>(buf.size())), &got)) throw winHttpError("read");
+            // Not another byte the old way once the proxy setting changed (the .part file resumes on a retry).
+            if (proxy::generation() != proxyGeneration) throw PodcastError("the proxy setting changed");
+            const size_t got = readSome(r, buf.data(), buf.size());
             if (got == 0) break;
             if (std::fwrite(buf.data(), 1, got, f) != got) throw PodcastError("could not write the file (disk full?)");
-            done += got;
+            done += static_cast<int64_t>(got);
             if (done > kMaxDownload) throw PodcastError("file too large");
             if (progress && (done - reported >= 256 * 1024 || done == total)) {
                 reported = done;
@@ -1849,15 +2155,15 @@ void Store::load(const fs::path& file) {
     known_.clear();
     knownOrder_.clear();
     spotify_.clear();
+    shows_.clear();
     dirty_ = false;
     ++revision_;
-    std::ifstream f(file, std::ios::binary);
-    if (!f) return;   // first run
-    std::stringstream ss;
-    ss << f.rdbuf();
+    // Not JSON (a power cut, a bad disk): set aside as podcasts.json.corrupt and the previous copy (.old) loaded
+    // (core/SafeFile). Missing: the first run.
+    const auto loaded = safefile::readJson(file);
+    if (!loaded) return;
     try {
-        const json j = json::parse(ss.str());
-        if (!j.is_object()) throw PodcastError("not an object");
+        const json& j = *loaded;
         if (j.contains("subscriptions") && j["subscriptions"].is_array())
             for (const auto& s : j["subscriptions"]) {
                 try {
@@ -1899,9 +2205,18 @@ void Store::load(const fs::path& file) {
                 }
                 if (spotify_.size() >= kMaxSpotifyLinks) break;
             }
+        if (j.contains("shows") && j["shows"].is_object())
+            for (const auto& [feed, o] : j["shows"].items()) {
+                if (!isHttpUrl(feed) || !o.is_object()) continue;
+                ShowPrefs p;
+                p.trimSilence = static_cast<int>(std::clamp<int64_t>(o.contains("trim") ? num64(o, "trim") : -1, -1, 1));
+                p.voiceBoost = static_cast<int>(std::clamp<int64_t>(o.contains("voice") ? num64(o, "voice") : -1, -1, 1));
+                p.savedMs = std::max<int64_t>(0, num64(o, "saved"));
+                if (p != ShowPrefs{}) shows_[feed] = p;
+                if (shows_.size() >= kMaxShowPrefs) break;
+            }
     } catch (const std::exception& e) {
         // Kept as podcasts.json.bad, so the next save (which writes only what could be read) loses nothing.
-        f.close();
         auto bad = file;
         bad += L".bad";
         std::error_code ec;
@@ -1934,30 +2249,20 @@ bool Store::save() {
     for (const auto& e : queue_) queue.push_back(storedEpisode(e));
     json links = json::object();
     for (const auto& [uri, l] : spotify_) links[uri] = spotifyLinkJson(l);
-    const json j = {{"version", 1},           {"subscriptions", std::move(subs)}, {"episodes", std::move(eps)},
-                    {"queue", std::move(queue)}, {"spotify", std::move(links)}};
-    const std::string data = j.dump(-1, ' ', false, json::error_handler_t::replace);
-    auto tmp = file_;
-    tmp += L".tmp";
-    std::error_code ec;
-    fs::create_directories(file_.parent_path(), ec);
-    {
-        // On the disk before the rename: a power loss right after a save must not leave a file of zeros.
-        const HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        DWORD written = 0;
-        bool ok = h != INVALID_HANDLE_VALUE && WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
-                  written == data.size() && FlushFileBuffers(h);
-        const DWORD error = ok ? 0 : GetLastError();
-        if (h != INVALID_HANDLE_VALUE) ok = CloseHandle(h) && ok;
-        if (!ok) {
-            ST_LOG_ERROR("podcasts", "failed to write podcasts.json (error {})", error);
-            fs::remove(tmp, ec);
-            return false;
-        }
+    json shows = json::object();
+    for (const auto& [feed, p] : shows_) {
+        json o = json::object();
+        if (p.trimSilence >= 0) o["trim"] = p.trimSilence;
+        if (p.voiceBoost >= 0) o["voice"] = p.voiceBoost;
+        if (p.savedMs > 0) o["saved"] = p.savedMs;
+        shows[feed] = std::move(o);
     }
-    if (!MoveFileExW(tmp.c_str(), file_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        ST_LOG_ERROR("podcasts", "failed to replace podcasts.json (error {})", GetLastError());
-        fs::remove(tmp, ec);
+    const json j = {{"version", 1},           {"subscriptions", std::move(subs)}, {"episodes", std::move(eps)},
+                    {"queue", std::move(queue)}, {"spotify", std::move(links)},       {"shows", std::move(shows)}};
+    // core/SafeFile: on the disk before the rename (a power loss right after a save must not leave a file of zeros),
+    // the previous file kept as .old.
+    if (!safefile::write(file_, j.dump(-1, ' ', false, json::error_handler_t::replace))) {
+        ST_LOG_ERROR("podcasts", "failed to save podcasts.json");
         return false;
     }
     dirty_ = false;
@@ -2253,6 +2558,35 @@ void Store::rejectSpotifyLink(const std::string& showUri, int64_t now) {
     l.checkedAt = now;
     ++revision_;
     dirty_ = true;
+}
+
+Store::ShowPrefs Store::showPrefs(const std::string& feedUrl) const {
+    const auto it = shows_.find(feedUrl);
+    return it == shows_.end() ? ShowPrefs{} : it->second;
+}
+
+void Store::setShowSpeech(const std::string& feedUrl, int trimSilence, int voiceBoost) {
+    if (!isHttpUrl(feedUrl)) return;
+    ShowPrefs p = showPrefs(feedUrl);
+    p.trimSilence = std::clamp(trimSilence, -1, 1);
+    p.voiceBoost = std::clamp(voiceBoost, -1, 1);
+    if (p == showPrefs(feedUrl)) return;
+    if (p == ShowPrefs{}) shows_.erase(feedUrl);
+    else if (shows_.size() < kMaxShowPrefs || shows_.contains(feedUrl)) shows_[feedUrl] = p;
+    changed();
+}
+
+void Store::addSavedTime(const std::string& feedUrl, int64_t ms) {
+    if (ms <= 0 || !isHttpUrl(feedUrl)) return;
+    if (!shows_.contains(feedUrl) && shows_.size() >= kMaxShowPrefs) return;
+    shows_[feedUrl].savedMs += ms;
+    dirty_ = true;   // saved with the next save; no listeners (it grows while playing)
+}
+
+int64_t Store::totalSavedMs() const {
+    int64_t total = 0;
+    for (const auto& [feed, p] : shows_) total += p.savedMs;
+    return total;
 }
 
 Store& store() {

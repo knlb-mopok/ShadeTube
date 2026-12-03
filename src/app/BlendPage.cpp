@@ -3,6 +3,7 @@
 #include "app/Blends.h"
 
 #include "app/Blacklist.h"
+#include "app/ContentFilter.h"
 #include "app/CollapsingHeader.h"
 #include "app/PageWidgets.h"
 #include "app/Pages.h"
@@ -108,7 +109,7 @@ void openBlend(const std::string& id, bool play) {
 std::vector<Track> tracksOf(const Info& b) {
     std::vector<Track> out;
     for (const auto& r : b.mix.rows)
-        if (!blacklist::isBlocked(r.track)) out.push_back(r.track);
+        if (!filters::keepOutOfPicks(r.track)) out.push_back(r.track);   // kara liste + content filters
     return out;
 }
 
@@ -180,7 +181,7 @@ public:
         const float h = std::max(pointer, keyboardFocused() ? 1.f : 0.f);
         const Rect art = artRect();
         const float shown = pagetx::presence(this);
-        c.pushTransform(D2D1::Matrix3x2F::Translation(0, ui::card::lift(pointer, p)));
+        c.pushTransform(gfx::Matrix::Translation(0, ui::card::lift(pointer, p)));
         c.pushScale(ui::card::pressScale(p), {art.cx(), art.cy()});
         if (shown > 0.f) {
             ui::card::paintBack(c, art, h * shown);

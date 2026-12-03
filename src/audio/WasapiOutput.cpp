@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cwchar>
 #include <format>
 #include <mutex>
 #include <string>
@@ -96,7 +97,44 @@ private:
     bool followDefault_ = true;
 };
 
+namespace {
+
+// The simulated outage (simulateOutage / SHADETUBE_AUDIO_OUTAGE).
+std::atomic<bool> g_outage{false};
+
+struct OutageWindow {
+    ULONGLONG start = 0, from = 0, to = 0;   // to == 0: none
+};
+
+const OutageWindow& outageWindow() {
+    static const OutageWindow w = [] {
+        OutageWindow r;
+        wchar_t v[64] = {};
+        unsigned long long from = 0, to = 0;
+        if (GetEnvironmentVariableW(L"SHADETUBE_AUDIO_OUTAGE", v, 64) > 0 && swscanf_s(v, L"%llu-%llu", &from, &to) == 2 &&
+            to > from) {
+            r = {GetTickCount64(), from, to};
+            ST_LOG_INFO("audio", "simulated device outage {}-{} ms after startup", from, to);
+        }
+        return r;
+    }();
+    return w;
+}
+
+bool outageNow() {
+    if (g_outage.load(std::memory_order_relaxed)) return true;
+    const OutageWindow& w = outageWindow();
+    if (w.to == 0) return false;
+    const ULONGLONG t = GetTickCount64() - w.start;
+    return t >= w.from && t < w.to;
+}
+
+} // namespace
+
+void WasapiOutput::simulateOutage(bool on) { g_outage.store(on); }
+
 WasapiOutput::WasapiOutput(void* wakeEvent) : wakeEvent_(wakeEvent) {
+    outageWindow();   // its clock starts with the first output
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator_));
     if (SUCCEEDED(hr)) {
@@ -153,6 +191,23 @@ WAVEFORMATEXTENSIBLE makeFormat(uint32_t rate, uint32_t channels, uint16_t bits,
                                         : 0;
     fmt.SubFormat = isFloat ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
     return fmt;
+}
+
+// PKEY_AudioEndpoint_FormFactor (mmdeviceapi.h declares it; defined here so no GUID library is needed).
+constexpr PROPERTYKEY kFormFactorKey = {{0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 0};
+
+// An endpoint's friendly name and whether it is headphones / a headset.
+void readEndpoint(IMMDevice* device, std::wstring& name, bool& headphones) {
+    name.clear();
+    headphones = false;
+    ComPtr<IPropertyStore> props;
+    if (!device || FAILED(device->OpenPropertyStore(STGM_READ, &props))) return;
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal) name = v.pwszVal;
+    PropVariantClear(&v);
+    if (SUCCEEDED(props->GetValue(kFormFactorKey, &v)) && v.vt == VT_UI4) headphones = v.ulVal == Headphones || v.ulVal == Headset;
+    PropVariantClear(&v);
 }
 
 // The device would refuse every exclusive format: someone else holds it, or exclusive use is switched off for it.
@@ -221,12 +276,17 @@ std::vector<uint32_t> WasapiOutput::exclusiveRates() {
 HRESULT WasapiOutput::open(uint32_t sampleRate, uint32_t channels) {
     close();
     if (!enumerator_) return E_NOINTERFACE;
+    if (outageNow()) return AUDCLNT_E_DEVICE_IN_USE;
     bool followDefault = true;
     ComPtr<IMMDevice> device = pickDevice(followDefault, true);
     if (!device) return E_NOTFOUND;
     LPWSTR id = nullptr;
     if (SUCCEEDED(device->GetId(&id)) && id) {
         if (notifier_) notifier_->setDevice(id, preferred_, followDefault);
+        if (deviceId_ != id) {
+            deviceId_ = id;
+            readEndpoint(device.Get(), deviceName_, deviceHeadphones_);
+        }
         CoTaskMemFree(id);
     }
     info_ = {};
@@ -390,6 +450,7 @@ HRESULT WasapiOutput::stop() {
 HRESULT WasapiOutput::padding(uint32_t& frames) {
     frames = 0;
     if (!client_) return E_UNEXPECTED;
+    if (outageNow()) return AUDCLNT_E_DEVICE_INVALIDATED;
     if (info_.exclusive) {
         UINT64 pos = 0;
         const HRESULT hr = clock_->GetPosition(&pos, nullptr);
@@ -489,20 +550,13 @@ std::vector<WasapiOutput::Endpoint> WasapiOutput::endpoints(std::wstring& defaul
             devices->GetCount(&count);
             for (UINT i = 0; i < count; ++i) {
                 ComPtr<IMMDevice> device;
-                ComPtr<IPropertyStore> props;
                 if (FAILED(devices->Item(i, &device))) continue;
                 Endpoint e;
                 id = nullptr;
                 if (FAILED(device->GetId(&id)) || !id) continue;
                 e.id = id;
                 CoTaskMemFree(id);
-                if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &props))) {
-                    PROPVARIANT name;
-                    PropVariantInit(&name);
-                    if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &name)) && name.vt == VT_LPWSTR && name.pwszVal)
-                        e.name = name.pwszVal;
-                    PropVariantClear(&name);
-                }
+                readEndpoint(device.Get(), e.name, e.headphones);
                 if (e.name.empty()) e.name = e.id;
                 out.push_back(std::move(e));
             }

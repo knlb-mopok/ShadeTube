@@ -5,12 +5,15 @@
 #include "app/AppContext.h"
 #include "app/PageWidgets.h"
 #include "app/Pages.h"
+#include "app/SystemOpen.h"
 #include "core/Settings.h"
 #include "gfx/Theme.h"
 #include "ui/Controls.h"
 #include "ui/Layout.h"
 
+#ifdef _WIN32
 #include <shellapi.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -21,7 +24,7 @@
 
 namespace st::app {
 
-inline void openPath(const std::wstring& path) { ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+inline void openPath(const std::wstring& path) { sysopen::path(path); }
 
 // A row the Ayarlar search can find: its visible texts (title, description...), as shown in the UI language. The
 // filter (app/SettingsCards.h) walks a card's widgets: rows with this interface are matched and hidden one by one,
@@ -58,6 +61,12 @@ public:
         return c;
     }
     float controlWidth() const { return natural_ ? std::max(controlW_, std::ceil(natural_())) : controlW_; }
+    // A description that changes (a test result): the row grows or shrinks with it.
+    void setDescription(std::wstring desc) {
+        desc_.setText(std::move(desc));
+        requestLayout();
+        invalidate();
+    }
     float preferredHeight(float w) override { return std::max(64.f, 22 + 20 + desc_.measure(w - controlWidth() - 48).h + 18); }
     void layout() override {
         if (!control_) return;
@@ -229,7 +238,9 @@ inline ui::Toggle* settingsToggle(ui::Column* c, const std::wstring& title, cons
 void buildEndlessPlaybackRows(ui::Column* c, const std::function<void()>& rebuild);   // OYNATMA   (app/PlaybackSettings.cpp)
 void buildSmartShuffleRows(ui::Column* c, const std::function<void()>& rebuild);      // OYNATMA   (app/SmartShuffle.cpp)
 void buildAltSourceRows(ui::Column* c, const std::function<void()>& rebuild);         // OYNATMA   (app/AltSourceSettings.cpp)
+void buildLyricsSourceRows(ui::Column* c, const std::function<void()>& rebuild);      // OYNATMA   (app/LyricsSourceSettings.cpp)
 void buildBlacklistSection(ui::Column* c, const std::function<void()>& rebuild);      // KARA LİSTE (app/PlaybackSettings.cpp)
+void buildContentFilterRows(ui::Column* c, const std::function<void()>& rebuild);     // İÇERİK FİLTRELERİ (app/ContentFilterUi.cpp)
 void buildLocalFilesSection(ui::Column* c, const std::function<void()>& rebuild);     // YEREL MÜZİK (app/LocalFilesPage.cpp)
 void buildAboutSection(ui::Column* c, const std::function<void()>& rebuild);          // HAKKINDA  (app/AboutSettings.cpp)
 void buildAudioRows(ui::Column* c, const std::function<void()>& rebuild);             // SES       (app/AudioSettings.cpp)
@@ -243,5 +254,10 @@ void buildPreviewRows(ui::Column* c, const std::function<void()>& rebuild);     
 void buildThemeStudioRows(ui::Column* c, const std::function<void()>& rebuild);       // Görünüm   (app/ThemeStudioUi.cpp)
 void buildVideoRows(ui::Column* c, const std::function<void()>& rebuild);             // OYNATMA   (app/VideoMode.cpp)
 void buildSongNotificationRow(ui::Column* c, const std::function<void()>& rebuild);   // PENCERE   (app/SongNotifier.cpp)
+void buildProxyRows(ui::Column* c, const std::function<void()>& rebuild);             // Bağlantılar (app/ProxySettings.cpp)
+void buildPrivateSessionRows(ui::Column* c, const std::function<void()>& rebuild);    // BAĞLANTILAR (app/PrivateSessionUi.cpp)
+void buildAudioFocusRows(ui::Column* c, const std::function<void()>& rebuild);        // OYNATMA   (app/AudioFocusUi.cpp)
+void buildSnoozeSection(ui::Column* c, const std::function<void()>& rebuild);         // KARA LİSTE (app/PlaybackSettings.cpp)
+void buildArtistEventsRows(ui::Column* c, const std::function<void()>& rebuild);      // BAĞLANTILAR (app/ArtistEventsUi.cpp)
 
 } // namespace st::app

@@ -1,14 +1,19 @@
 // Settings page and the page factory.
 #include "app/Bpm.h"
 #include "app/Accounts.h"
+#include "app/Commands.h"
 #include "app/LyricsService.h"
 #include "app/PageWidgets.h"
 #include "app/Pages.h"
 #include "app/Scrobbler.h"
 #include "app/SettingsCards.h"
 #include "app/SettingsWidgets.h"
+#ifndef _WIN32
+#include "app/Tray.h"   // Tray::shownInDesktop (Windows: the notification area is always there)
+#endif
 #include "app/Social.h"
 #include "app/Source.h"
+#include "app/SystemOpen.h"
 #include "core/CrashHandler.h"
 #include "core/I18n.h"
 #include "core/Paths.h"
@@ -23,7 +28,13 @@
 #include "ui/Window.h"
 #include "ytmusic/YtMusic.h"
 
+#ifdef _WIN32
 #include <shellapi.h>
+#else
+#include "app/WinCompat_linux.h"
+
+#include <glib.h>   // g_get_user_special_dir: the Music folder the download texts name
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -54,6 +65,16 @@ namespace type = gfx::type;
 
 namespace {
 
+#ifndef _WIN32
+// The default download folder as Linux names it (core/Paths_linux downloadsDir, without creating it): the desktop's
+// Music folder (XDG, e.g. /home/ada/Müzik) / ShadeTube, written in full (the UI font's small "~" reads as a dash).
+std::wstring defaultDownloadsShown() {
+    const char* music = g_get_user_special_dir(G_USER_DIRECTORY_MUSIC);
+    const std::string base = music && *music ? std::string(music) : std::string(g_get_home_dir()) + "/Music";
+    return toWide(base + "/ShadeTube");
+}
+#endif
+
 uintmax_t folderSize(const std::filesystem::path& p) {
     std::error_code ec;
     uintmax_t total = 0;
@@ -73,8 +94,9 @@ std::wstring mb(uintmax_t bytes) {
 
 // The category cards in page order. The ids are the deep links (Route{Settings, <id>}: "--route settings:<id>", the
 // command palette), unchanged from the sections the page had before the cards.
-constexpr const char* kCardIds[] = {"spotify", "connections", "playback", "audio", "appearance", "window", "keyboard",
-                                    "downloads", "local", "storage", "remote", "jam", "blocklist", "about"};
+constexpr const char* kCardIds[] = {"spotify", "connections", "playback", "lyrics", "audio", "appearance", "window",
+                                    "keyboard", "downloads", "local", "storage", "remote", "jam", "filters", "blocklist",
+                                    "about"};
 
 bool isCardId(std::string_view id) {
     return std::any_of(std::begin(kCardIds), std::end(kCardIds), [&](const char* k) { return id == k; });
@@ -143,7 +165,28 @@ public:
                     if (!ref.expired()) build();
                 });
             };
+#ifndef _WIN32
+        watchTray(20);
+#endif
     }
+
+#ifndef _WIN32
+    // Linux: whether the desktop shows tray icons is known only once a StatusNotifierWatcher took ShadeTube's icon
+    // (app/Tray, asynchronous over D-Bus): a page built before that (started straight into Ayarlar) is built again
+    // with the tray rows when the answer comes, looked at every 0.5 s for the page's first 10 s.
+    void watchTray(int tries) {
+        if (tries <= 0) return;
+        Dispatcher::postDelayed(std::chrono::milliseconds(500), [this, ref = life_.ref(), tries] {
+            if (ref.expired()) return;
+            if (Tray::shownInDesktop() != builtWithTray_) {
+                build();
+                return;
+            }
+            watchTray(tries - 1);
+        });
+    }
+    bool builtWithTray_ = false;
+#endif
 
     void paint(Canvas& c) override {
         if (rect().w > 0) {
@@ -236,6 +279,9 @@ private:
 
     void build() {
         auto& s = Settings::get();
+#ifndef _WIN32
+        builtWithTray_ = Tray::shownInDesktop();
+#endif
         filter_.forget();   // the old cards and rows die with the rebuild
         cards_->clearChildren();
         cardList_.clear();
@@ -244,6 +290,21 @@ private:
         c = card("spotify", "spotify-link", tr(L"Spotify hesabı"), tr(L"Hesap bağlantısı ve yeni çıkan bildirimleri"));
         {
             auto* sess = ctx().session;
+            // Connection trouble of the account on: Spotify refused its cookie (sign in again), or Spotify can't be
+            // reached right now (the session keeps trying; the music and what is on screen stay).
+            if (sess && sess->loggedIn() && sess->expired()) {
+                auto* row = c->add<SettingRow>(tr(L"Spotify oturumu sona erdi"), tr(L"Spotify bu oturumu artık kabul etmiyor: çıkış yapılmış ya da süresi dolmuş. Kitaplığına yeniden ulaşmak için tekrar giriş yap."));
+                auto* again = row->control<Button>(160.f, ButtonKind::Primary, tr(L"Tekrar bağlan"), "spotify-link");
+                again->onClick = [] {
+                    if (ctx().startSpotifyLogin) ctx().startSpotifyLogin();
+                };
+            } else if (sess && sess->loggedIn() && sess->offline()) {
+                auto* row = c->add<SettingRow>(tr(L"Çevrimdışı"), tr(L"Spotify'a şu an ulaşılamıyor. Bağlantı gelince kendiliğinden yeniden denenir; oturumun açık kalır."));
+                auto* again = row->control<Button>(140.f, ButtonKind::Secondary, tr(L"Tekrar dene"), "refresh");
+                again->onClick = [] {
+                    if (ctx().session) ctx().session->retryNow();
+                };
+            }
             if (sess && sess->loggedIn()) {
                 const auto& p = sess->profile();
                 const std::wstring who = toWide(p.name.empty() ? p.username : p.name);
@@ -257,9 +318,27 @@ private:
                     if (ctx().logoutSpotify) ctx().logoutSpotify();
                 };
                 toggle(c, tr(L"Yeni çıkan bildirimleri"),
+#ifdef _WIN32
                        tr(L"Takip ettiğin bir sanatçı yeni bir albüm, tekli ya da EP yayımladığında Windows bildirimi "
                           L"gösterilir. Yeni çıkanlar birkaç saatte bir denetlenir."),
+#else
+                       tr(L"Takip ettiğin bir sanatçı yeni bir albüm, tekli ya da EP yayımladığında masaüstü bildirimi "
+                          L"gösterilir. Yeni çıkanlar birkaç saatte bir denetlenir."),
+#endif
                        s.newReleaseNotifications, [](bool v) { Settings::get().newReleaseNotifications = v; });
+            } else if (sess && sess->state() == spotify::SessionState::Connecting && sess->offline()) {
+                // A saved account that couldn't connect (no network at startup): tried again, the cookie stays.
+                auto* row = c->add<SettingRow>(L"Spotify", tr(L"Spotify'a şu an ulaşılamıyor. Bağlantı gelince kendiliğinden yeniden denenir; oturumun açık kalır."));
+                auto* btn = row->control<Button>(160.f, ButtonKind::Secondary, tr(L"Tekrar dene"), "refresh");
+                btn->onClick = [] {
+                    if (ctx().session) ctx().session->retryNow();
+                };
+            } else if (sess && sess->state() == spotify::SessionState::LoggedOut && sess->expired()) {
+                auto* row = c->add<SettingRow>(tr(L"Spotify oturumu sona erdi"), tr(L"Spotify bu oturumu artık kabul etmiyor: çıkış yapılmış ya da süresi dolmuş. Kitaplığına yeniden ulaşmak için tekrar giriş yap."));
+                auto* btn = row->control<Button>(160.f, ButtonKind::Primary, tr(L"Tekrar bağlan"), "spotify-link");
+                btn->onClick = [] {
+                    if (ctx().startSpotifyLogin) ctx().startSpotifyLogin();
+                };
             } else {
                 const bool connecting = sess && sess->state() == spotify::SessionState::Connecting;
                 auto* row = c->add<SettingRow>(
@@ -288,10 +367,12 @@ private:
             };
         }
 
-        c = card("connections", "link", tr(L"Bağlantılar"), tr(L"Last.fm ve ListenBrainz scrobble, Discord durumu"));
+        c = card("connections", "link", tr(L"Bağlantılar"), tr(L"Last.fm ve ListenBrainz scrobble, Discord durumu, proxy"));
         buildConnections(c);
+        buildPrivateSessionRows(c, rebuilder());   // Gizli oturum: when it ends (app/PrivateSessionUi.cpp)
+        buildArtistEventsRows(c, rebuilder());   // concerts and upcoming releases (app/ArtistEventsUi)
 
-        c = card("playback", "play", tr(L"Oynatma"), tr(L"Ses kalitesi, şarkı sözleri, sonsuz çalma, yedek kaynak"));
+        c = card("playback", "play", tr(L"Oynatma"), tr(L"Ses kalitesi, sonsuz çalma, yedek kaynak"));
         {
             auto* row = c->add<SettingRow>(tr(L"Ses kalitesi"), tr(L"Yüksek: en yüksek bit hızı (Opus 160 / AAC 128). "
                                                                    L"Veri tasarrufu: en fazla 128 kbps AAC."));
@@ -305,13 +386,6 @@ private:
                    tr(L"Parça bitmeden 25 saniye önce sıradaki şarkı YouTube'da bulunur ve arabelleğe alınır: "
                       L"kesintisiz geçiş."),
                    s.preloadNext, [](bool v) { Settings::get().preloadNext = v; });
-            toggle(c, tr(L"Şarkı sözleri"),
-                   tr(L"LRCLIB'den senkronize sözler; Spotify'a bağlıyken orada bulunmayanlar Spotify'dan gelir. Müzik "
-                      L"dosyalarının yanındaki .lrc dosyaları ve etiketlerdeki sözler önce okunur. Şimdi Çalıyor'da ve "
-                      L"tam ekran söz görünümünde gösterilir."),
-                   s.lyricsEnabled,
-                   [](bool v) { Settings::get().lyricsEnabled = v; });
-            buildLyricsTranslationRow(c);
             toggle(c, tr(L"Müzik dışı bölümleri atla"),
                    tr(L"SponsorBlock topluluk verisiyle müzik videolarındaki konuşma, sponsor ve tanıtım bölümleri "
                       L"çalarken otomatik atlanır, MP3 indirmelerde ise dosyadan kesilir. Hangi videoyu dinlediğin "
@@ -322,14 +396,32 @@ private:
             buildAltSourceRows(c, rebuilder());
             buildPreviewRows(c, rebuilder());
             buildVideoRows(c, rebuilder());
+            buildAudioFocusRows(c, rebuilder());   // headphones / Bluetooth gone, calls (app/AudioFocusUi.cpp)
+        }
+
+        // Lyrics: on / off, the translation language, the online sources and their order.
+        c = card("lyrics", "lyrics", tr(L"Şarkı sözleri"), tr(L"Kaynaklar ve sıraları, kelime kelime sözler, çeviri dili"));
+        {
+            toggle(c, tr(L"Şarkı sözleri"),
+                   tr(L"Senkronize sözler, aşağıdaki kaynaklardan sırayla; müzik dosyalarının yanındaki .lrc dosyaları ve "
+                      L"etiketlerdeki sözler önce okunur. Şimdi Çalıyor'da, tam ekran söz görünümünde ve mini oynatıcıda "
+                      L"gösterilir."),
+                   s.lyricsEnabled, [](bool v) { Settings::get().lyricsEnabled = v; });
+            buildLyricsTranslationRow(c);
+            buildLyricsSourceRows(c, rebuilder());
         }
 
         // Equalizer, crossfade, output device.
         c = card("audio", "sliders", tr(L"Ses"), tr(L"Ses dengeleme, şarkı geçişi, ekolayzer, çıkış aygıtı"));
         buildAudioRows(c, rebuilder());
 
+#ifdef _WIN32
         c = card("appearance", "palette", tr(L"Görünüm"),
                  tr(L"Temalar, vurgu rengi, köşeler, yazı tipi, dil, ölçek, Mica"));
+#else
+        c = card("appearance", "palette", tr(L"Görünüm"),
+                 tr(L"Temalar, vurgu rengi, köşeler, yazı tipi, dil, ölçek"));   // no Mica on Linux (3.84)
+#endif
         {
             // Tema + the theme gallery, theme files, accent source + fixed color, corners, UI font (app/ThemeStudioUi.cpp).
             buildThemeStudioRows(c, rebuilder());
@@ -341,13 +433,21 @@ private:
                        ui::motion::setReduced(v);
                    });
             toggle(c, tr(L"Sayfa geçişleri"),
+#ifdef _WIN32
                    tr(L"Sayfalar kısa bir kayma ve solmayla değişir; açtığın albümün ya da listenin kapağı yeni "
                       L"sayfadaki yerine uçar. Hareketi azalt açıkken ya da Windows'ta animasyon efektleri kapalıyken "
                       L"sayfalar anında değişir."),
+#else
+                   // The desktop's switch: gtk-enable-animations (GNOME: Erişilebilirlik › Animasyonlar).
+                   tr(L"Sayfalar kısa bir kayma ve solmayla değişir; açtığın albümün ya da listenin kapağı yeni "
+                      L"sayfadaki yerine uçar. Hareketi azalt açıkken ya da masaüstünün animasyonları kapalıyken "
+                      L"sayfalar anında değişir."),
+#endif
                    s.pageTransitions, [](bool v) { Settings::get().pageTransitions = v; });
             buildDisplayRows(c, rebuilder());   // "Arayüz ölçeği", "Liste yoğunluğu" (app/Display.cpp)
+#ifdef _WIN32
             // Mica (Windows 11 22H2+) behind the main window; the mini player stays opaque. Live once the window was
-            // created with it (ui::Window::backdropLive), else from the next start.
+            // created with it (ui::Window::backdropLive), else from the next start. Linux: no such material, no row.
             {
                 using Avail = ui::Window::BackdropAvailability;
                 const Avail avail = ui::Window::backdropAvailability();
@@ -385,38 +485,86 @@ private:
                     };
                 }
             }
+#endif
         }
 
+#ifdef _WIN32
         c = card("window", "mini-player", tr(L"Pencere ve sistem"),
                  tr(L"Sistem tepsisi, mini oynatıcı, Windows ile başlat"));
+#else
+        // The tray's rows only where the desktop shows tray icons (below).
+        c = card("window", "mini-player", tr(L"Pencere ve sistem"),
+                 Tray::shownInDesktop() ? tr(L"Sistem tepsisi, mini oynatıcı, oturum açınca başlat")
+                                        : tr(L"Mini oynatıcı, oturum açınca başlat"));
+#endif
         {
+#ifdef _WIN32
             toggle(c, tr(L"Kapatınca sistem tepsisine küçült"),
                    tr(L"Pencereyi kapattığında ShadeTube bildirim alanında çalmaya devam eder. Tamamen çıkmak için "
                       L"tepsi simgesine sağ tıklayıp Çıkış'ı seç."),
                    s.closeToTray, [](bool v) { Settings::get().closeToTray = v; });
+            toggle(c, tr(L"Tek renk tepsi simgesi"),
+                   tr(L"Bildirim alanındaki simge, Windows'un kendi simgeleri gibi beyaz olur; açık görev çubuğunda "
+                      L"koyu."),
+                   s.trayIconMono, [](bool v) {
+                       Settings::get().trayIconMono = v;
+                       if (ctx().applyTrayIcon) ctx().applyTrayIcon();
+                   });
+#else
+            // Only where the desktop shows tray icons (a StatusNotifierWatcher; stock GNOME has none).
+            if (Tray::shownInDesktop())
+                toggle(c, tr(L"Kapatınca sistem tepsisine küçült"),
+                       tr(L"Pencereyi kapattığında ShadeTube sistem tepsisinde çalmaya devam eder. Tamamen çıkmak için "
+                          L"tepsi simgesinin menüsünden Çıkış'ı seç."),
+                       s.closeToTray, [](bool v) { Settings::get().closeToTray = v; });
+#endif
+#ifdef _WIN32
             auto* row = c->add<SettingRow>(
                 tr(L"Mini oynatıcı"), tr(L"Her zaman üstte duran küçük pencere; ana pencere gizlenir. Büyüt ile tam "
                                          L"pencereye dönersin, konumu hatırlanır."));
+#else
+            // Linux: the desktop places the window and keeps it in the normal stacking (3.84).
+            auto* row = c->add<SettingRow>(
+                tr(L"Mini oynatıcı"), tr(L"Küçük bir pencere; ana pencere gizlenir. Büyüt ile tam pencereye dönersin."));
+#endif
             auto* open = row->control<Button>(100.f, ButtonKind::Secondary, tr(L"Aç"), "mini-player");
             open->onClick = [] {
                 if (ctx().openMiniPlayer) ctx().openMiniPlayer();
             };
+#ifdef _WIN32
+            // The taskbar button's progress (winshell::ThumbBar); Linux has no taskbar progress of its own.
             toggle(c, tr(L"Görev çubuğunda ilerlemeyi göster"),
                    tr(L"Çalan şarkının konumu görev çubuğu düğmesinde görünür: çalarken yeşil, duraklatınca sarı."),
                    s.taskbarProgress, [](bool v) { Settings::get().taskbarProgress = v; });
+#endif
             buildSongNotificationRow(c, rebuilder());   // app/SongNotifier.cpp
             buildStartupRows(c, rebuilder());
         }
 
+#ifdef _WIN32
         c = card("keyboard", "keyboard", tr(L"Klavye kısayolları"), tr(L"Uygulama içi ve genel kısayollar"));
+#else
+        // Global shortcuts only where the desktop offers them (app/SystemSettings.cpp, buildShortcutRows).
+        c = card("keyboard", "keyboard", tr(L"Klavye kısayolları"),
+                 commands::globalHotkeysAvailable() ? tr(L"Uygulama içi ve genel kısayollar")
+                                                    : tr(L"Uygulama içi kısayollar"));
+#endif
         buildShortcutRows(c, rebuilder());
 
         c = card("downloads", "download", tr(L"İndirme ve çevrimdışı"), tr(L"İndirme kalitesi, klasör, çevrimdışı senkron"));
         {
+#ifdef _WIN32
             auto* row = c->add<SettingRow>(
                 tr(L"İndirme kalitesi"),
                 tr(L"Şarkılar YouTube'dan indirilip gerçek MP3'e dönüştürülür (Music\\ShadeTube\\Sanatçı\\Albüm). "
                    L"Yüksek kalite = daha büyük dosya. \"Orijinal\" dönüştürmeden m4a olarak kaydeder."));
+#else
+            auto* row = c->add<SettingRow>(
+                tr(L"İndirme kalitesi"),
+                i18n::format(tr(L"Şarkılar YouTube'dan indirilip gerçek MP3'e dönüştürülür ({}/Sanatçı/Albüm). "
+                                L"Yüksek kalite = daha büyük dosya. \"Orijinal\" dönüştürmeden m4a olarak kaydeder."),
+                             {defaultDownloadsShown()}));
+#endif
             const int cur = s.downloadMp3Kbps == 0 ? 3 : s.downloadMp3Kbps >= 320 ? 0 : s.downloadMp3Kbps >= 256 ? 1 : 2;
             // Bit rates are not words; only "Orijinal" is a text.
             auto* seg = row->control<Segmented>(
@@ -430,9 +578,16 @@ private:
                    tr(L"Şarkı sözleri MP3 dosyasının etiketine yazılır; senkronize sözler ayrıca dosyanın yanına aynı "
                       L"adla bir .lrc dosyası olarak kaydedilir."),
                    s.lyricsInDownloads, [](bool v) { Settings::get().lyricsInDownloads = v; });
+#ifdef _WIN32
             auto* row2 = c->add<SettingRow>(
                 tr(L"İndirme klasörü"), tr(L"Varsayılan: Müzik\\ShadeTube. Dosyalar Sanatçı/Albüm alt klasörlerine, "
                                            L"kapak ve etiketleriyle yazılır."));
+#else
+            auto* row2 = c->add<SettingRow>(
+                tr(L"İndirme klasörü"),
+                i18n::format(tr(L"Varsayılan: {}. Dosyalar Sanatçı/Albüm alt klasörlerine, kapak ve etiketleriyle yazılır."),
+                             {defaultDownloadsShown()}));
+#endif
             auto* open = row2->control<Button>(140.f, ButtonKind::Secondary, tr(L"Klasörü aç"), "folder");
             open->onClick = [] {
                 const auto& st = Settings::get();
@@ -474,8 +629,14 @@ private:
             // {} = the first sentence: "Kayıtlı rapor yok." / "3 rapor."
             auto* row3 = c->add<SettingRow>(
                 tr(L"Çökme raporları"),
+#ifdef _WIN32
                 i18n::format(tr(L"{} ShadeTube çökerse bir .dmp dosyası buraya kaydedilir; hiçbir yere gönderilmez. "
                                 L"Bir sorunu bildirirken bu dosyayı paylaşabilirsin."),
+#else
+                // core/CrashHandler_linux.cpp writes a text report (.log): the signal, the stack, the threads.
+                i18n::format(tr(L"{} ShadeTube çökerse bir .log dosyası buraya kaydedilir; hiçbir yere gönderilmez. "
+                                L"Bir sorunu bildirirken bu dosyayı paylaşabilirsin."),
+#endif
                              {dumps == 0 ? std::wstring(tr(L"Kayıtlı rapor yok."))
                                          : i18n::plural(L"{} rapor.", dumps)}));
             auto* crashes = row3->control<Button>(140.f, ButtonKind::Secondary, tr(L"Klasörü aç"), "folder");
@@ -502,8 +663,12 @@ private:
         c = card("jam", "users", tr(L"Birlikte dinle"), tr(L"Görünen ad, MQTT sunucusu, gizlilik"));
         buildJamRows(c, rebuilder());
 
+        c = card("filters", "filter", tr(L"İçerik filtreleri"), tr(L"Yapay zekâ müziği, müstehcen içerik, türler"));
+        buildContentFilterRows(c, rebuilder());
+
         c = card("blocklist", "error", tr(L"Kara liste"), tr(L"Engellenen şarkılar ve sanatçılar"));
         buildBlacklistSection(c, rebuilder());
+        buildSnoozeSection(c, rebuilder());   // Ertelenenler: songs snoozed for 30 days (app/PlaybackSettings.cpp)
 
         c = card("about", "info", tr(L"Hakkında"), tr(L"Sürüm, güncellemeler, kurulum"));
         buildAboutSection(c, rebuilder());
@@ -650,7 +815,7 @@ private:
         invalidate();
     }
 
-    // Last.fm / ListenBrainz scrobbling + Discord Rich Presence.
+    // Last.fm / ListenBrainz scrobbling + Discord Rich Presence + the app-wide proxy (app/ProxySettings).
     void buildConnections(ui::Column* c) {
         auto& s = Settings::get();
         toggle(c, tr(L"Dinlediklerini işle (scrobble)"),
@@ -697,7 +862,7 @@ private:
                     sc2->lastfmBeginAuth([](std::string url, std::string err) {
                         // `err` is a message for the user: Scrobbler translates it where it is produced.
                         if (!err.empty()) return toast(toWide(err), true);
-                        ShellExecuteW(nullptr, L"open", toWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        sysopen::url(url);
                         toast(tr(L"Tarayıcıda erişime izin ver, sonra \"Onayladım\"a bas."));
                     });
                 };
@@ -786,6 +951,8 @@ private:
         };
         appId->onChange = [apply](const std::wstring& v) { apply(v, false); };
         appId->onSubmit = [apply](const std::wstring& v) { apply(v, true); };
+
+        buildProxyRows(c, rebuilder());
     }
 
     // "Dil": a menu of the UI languages ("" = Windows' display language). The running language never changes; when
@@ -829,15 +996,23 @@ private:
     void buildLanguageRow(ui::Column* c) {
         const std::string chosen = Settings::get().language;
         const i18n::Language& target = i18n::resolve(chosen);
+#ifdef _WIN32
         auto* row = c->add<SettingRow>(
             tr(L"Dil"),
             tr(L"Arayüz dili. \"Windows dili\" Windows'un görüntü dilini izler (desteklenmiyorsa English)."));
+        const wchar_t* systemLanguage = tr(L"Windows dili");
+#else
+        // Linux: the language of the session's locale (LC_ALL / LC_MESSAGES / LANG, core/I18n).
+        auto* row = c->add<SettingRow>(
+            tr(L"Dil"), tr(L"Arayüz dili. \"Sistem dili\" oturumunun dilini izler (desteklenmiyorsa English)."));
+        const wchar_t* systemLanguage = tr(L"Sistem dili");
+#endif
         // The languages keep their native names ("Deutsch") in every UI language.
         auto* pick = row->control<Button>(200.f, ButtonKind::Secondary,
-                                          std::wstring(chosen.empty() ? tr(L"Windows dili") : target.name),
+                                          std::wstring(chosen.empty() ? systemLanguage : target.name),
                                           "chevron-down");
         pick->setDropdown(true);
-        pick->onClick = [this, pick] {
+        pick->onClick = [this, pick, systemLanguage] {
             const std::string cur = Settings::get().language;
             auto choose = [this](std::string code) {
                 return [this, code] {
@@ -847,7 +1022,7 @@ private:
                 };
             };
             std::vector<ui::MenuItem> items;
-            ui::MenuItem sys{tr(L"Windows dili"), "settings", L"", choose("")};
+            ui::MenuItem sys{systemLanguage, "settings", L"", choose("")};
             sys.checked = cur.empty();
             items.push_back(std::move(sys));
             items.push_back(ui::MenuItem::sep());

@@ -8,7 +8,8 @@
 //   local     : sidecar .lrc (UTF-8, UTF-16 LE, ANSI), embedded tags, sidecar vs tag priority
 //   timeline  : a music video's non-music parts taken out of / put back into the lyrics' clock
 //   chain     : the order of the providers and what the cache remembers (offline: cache entries are planted, the
-//               fallback provider is a stub; LRCLIB is never reached)
+//               fallback provider is a stub; LRCLIB is never reached - every request would go to a transport that
+//               refuses and counts it). The word-level sources' order is checked in wordlyrics_test.
 //   offsets   : per-track offsets persisted, clamped, removed at 0
 //   picker    : "Yanlış sözler mi?": LRCLIB search JSON, the picker's order, previews, picked .lrc / .txt files, the
 //               stored choices (persisted, files deleted when unused, unsafe names refused) and fetch() with each pick
@@ -22,12 +23,14 @@
 #include "audio/Downloader.h"
 #include "core/Utf.h"
 #include "lyrics/Lyrics.h"
+#include "lyrics/WordSources.h"
 #include "spotify/Auth.h"
 #include "spotify/Session.h"
 #include "spotify/SpotifyApi.h"
 
 #include <nlohmann/json.hpp>
-#include <windows.h>
+
+#include "../TestEnv.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -274,8 +277,12 @@ static void testLocal() {
     CHECK(s.has_value() && s->synced && s->source == lyrics::kSourceFile && s->lines.size() == 2 && s->lines[1].text == "Dünya");
 
     // UTF-16 LE sidecar.
-    std::wstring wide = L"\xFEFF[00:03.00]Ünlü";
-    std::string u16(reinterpret_cast<const char*>(wide.data()), wide.size() * 2);
+    const std::u16string wide = u"\xFEFF[00:03.00]Ünlü";   // (not wchar_t: 32-bit on Linux)
+    std::string u16;
+    for (const char16_t c : wide) {
+        u16 += static_cast<char>(c & 0xFF);
+        u16 += static_cast<char>(c >> 8);
+    }
     CHECK(lyrics::decodeText(u16) == "[00:03.00]\xC3\x9Cnl\xC3\xBC");
     // ANSI (not UTF-8) decodes through the code page: only check it turns into valid UTF-8 text.
     const std::string ansi = "Caf\xE9";
@@ -342,6 +349,7 @@ static lyrics::Query query(const std::string& key, int* calls, K kind, bool sync
     q.cacheKey = key;
     q.title = "Title";
     q.artist = "Artist";
+    q.order = std::vector<std::string>{lyrics::kSourceLrclib, lyrics::kSourceSpotify};   // as before the word sources
     q.fallbackName = lyrics::kSourceSpotify;
     q.fallback = [calls, kind, syncedResult](const YoutubeExplode::CancellationToken&) {
         ++*calls;
@@ -472,6 +480,15 @@ static void testOffsets() {
         lyrics::Offsets o(file);
         CHECK(o.offsetMs("x") == 0 && o.offsetMs("y") == -1250);
     }
+    // A damaged file (a power cut): set aside as .corrupt, the previous save (.old: x and y) loads.
+    writeBytes(file, "{corrupt");
+    {
+        lyrics::Offsets restored(file);
+        CHECK(restored.offsetMs("y") == -1250 && restored.offsetMs("x") == 750);
+        CHECK(fs::exists(fs::path(file).concat(L".corrupt")));
+    }
+    // Damaged with no earlier copy: empty.
+    fs::remove(fs::path(file).concat(L".old"));
     writeBytes(file, "{corrupt");
     lyrics::Offsets bad(file);
     CHECK(bad.offsetMs("y") == 0);
@@ -658,11 +675,13 @@ static void testPicker() {
 
 static void testLive(const std::vector<std::string>& ids) {
     std::printf("live\n");
-    // The app's cookie, copied into the temp profile (read-only use of the user's profile).
+#ifdef _WIN32
+    // The app's cookie, copied into the temp profile (read-only use of the user's profile). Linux: SHADETUBE_SPDC.
     if (const wchar_t* lad = _wgetenv(L"LOCALAPPDATA")) {
         std::error_code ec;
         fs::copy_file(fs::path(lad) / L"ShadeTube" / L"spotify.dat", g_dir / L"spotify.dat", fs::copy_options::overwrite_existing, ec);
     }
+#endif
     std::string sp;
     if (const char* e = std::getenv("SHADETUBE_SPDC"); e && *e) sp = e;
     else sp = spotify::store::loadCookie();
@@ -694,14 +713,21 @@ static void testLive(const std::vector<std::string>& ids) {
 }
 
 int main(int argc, char** argv) {
-    SetConsoleOutputCP(CP_UTF8);
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    g_dir = fs::path(tmp) / (L"shadetube_lyrics_test_" + std::to_wstring(GetCurrentProcessId()));   // runs may overlap
+    st::testenv::utf8Console();
+    // runs may overlap
+    g_dir = st::testenv::tempDir() / ("shadetube_lyrics_test_" + std::to_string(st::testenv::pid()));
     std::error_code ec;
     fs::remove_all(g_dir, ec);
     fs::create_directories(g_dir, ec);
-    SetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", g_dir.c_str());   // before anything asks paths::appData()
+    st::testenv::setEnv("SHADETUBE_DATA_DIR", g_dir);   // before anything asks paths::appData()
+    // Offline: a request of the lyrics sources would be refused here (and counted).
+    static int requests = 0;
+    lyrics::setTransport([](const std::string&, const YoutubeExplode::Http::Headers&, const YoutubeExplode::CancellationToken&) {
+        ++requests;
+        YoutubeExplode::Http::HttpResponse r;
+        r.statusCode = 503;
+        return r;
+    });
 
     testLrc();
     testSpotify();
@@ -711,6 +737,8 @@ int main(int argc, char** argv) {
     testChain();
     testOffsets();
     testPicker();
+    CHECK(requests == 0);   // nothing went out
+    lyrics::setTransport({});
     if (argc > 1 && std::string(argv[1]) == "search") {   // LRCLIB's free-text search for the picker (read-only)
         const std::string text = argc > 2 ? argv[2] : "queen bohemian rhapsody";
         auto hits = lyrics::search(text);

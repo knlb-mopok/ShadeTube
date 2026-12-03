@@ -3,9 +3,11 @@
 #include "audio/Decoder.h"
 #include "audio/ProgressiveBuffer.h"
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <mfapi.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -276,9 +278,10 @@ Estimate estimate(const float* mono, size_t frames, uint32_t rate) {
 }
 
 namespace {
-// COM + Media Foundation for one call on a worker thread.
+// COM + Media Foundation for one call on a worker thread (Windows; FFmpeg needs neither).
 struct MfScope {
     bool ok = false;
+#ifdef _WIN32
     HRESULT co = E_FAIL;
     MfScope() {
         co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);   // RPC_E_CHANGED_MODE on an STA thread: not ours
@@ -288,11 +291,15 @@ struct MfScope {
         if (ok) MFShutdown();
         if (SUCCEEDED(co)) CoUninitialize();
     }
+#else
+    MfScope() : ok(true) {}
+#endif
 };
 } // namespace
 
 FileResult analyzeFile(const std::wstring& path, const std::string& mimeType, double maxSeconds,
-                       const std::atomic<bool>* cancel) {
+                       const std::atomic<bool>* cancel,
+                       const std::function<void(const float* mono, size_t frames, uint32_t rate)>& onAudio) {
     using clock = std::chrono::steady_clock;
     FileResult r;
     const auto t0 = clock::now();
@@ -369,6 +376,7 @@ FileResult analyzeFile(const std::wstring& path, const std::string& mimeType, do
             r.error = "too short";
             return r;
         }
+        if (onAudio) onAudio(mono.data(), mono.size(), rate);
         r.tempo = estimate(mono.data(), mono.size(), rate);
         r.analyzeMs = std::chrono::duration<double, std::milli>(clock::now() - t1).count();
     }

@@ -15,6 +15,7 @@
 #include "app/ServiceImport.h"
 #include "app/SettingsWidgets.h"
 #include "app/Source.h"
+#include "app/SystemOpen.h"
 #include "catalog/TrackKind.h"
 #include "core/Http.h"
 #include "core/I18n.h"
@@ -30,10 +31,17 @@
 #include "youtube/MatchService.h"
 #include "ytmusic/YtMusic.h"
 
+#ifdef _WIN32
 #include <knownfolders.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
+#else
+#include "app/WinCompat_linux.h"
+#include "ui/FileDialog.h"
+
+#include <glib.h>   // g_get_user_special_dir
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -50,13 +58,35 @@ namespace st::app::transfer {
 namespace {
 
 using catalog::Track;
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#endif
 using CT = YoutubeExplode::CancellationToken;
 namespace fs = std::filesystem;
 namespace pio = playlistio;
 
 Lifetime g_life;   // work of this module dies with the app
 int g_reading = 0;  // imports being read
+
+struct ImportJob;
+std::vector<std::weak_ptr<ImportJob>>& liveJobs();
+void cancelJob(ImportJob& job);
+
+// Exit: a list being read or matched stops (its worker uses the Spotify Api / MatchService App frees next; App waits
+// for the pool before it does). The token of the workers that have none of their own; UI thread.
+CT exitToken() {
+    static YoutubeExplode::CancellationTokenSource exit;
+    static const bool hooked = [] {
+        ctx().persistHooks.push_back([] {
+            exit.cancel();
+            for (const auto& j : liveJobs())
+                if (const auto job = j.lock()) cancelJob(*job);
+        });
+        return true;
+    }();
+    (void)hooked;
+    return exit.token();
+}
 
 // ---- Fetching a whole list ------------------------------------------------------------------------------------------
 
@@ -71,7 +101,7 @@ std::vector<Track> spotifyTracks(spotify::Api* api, const std::string& uri, cons
         for (auto& t : p.items) out.push_back(std::move(t));
         if (next <= offset || next >= p.total) break;
         offset = next;
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        for (int i = 0; i < 5 && !ct.isCancellationRequested(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     return out;
 }
@@ -117,6 +147,34 @@ std::wstring safeFileName(const std::string& name) {
 // Save dialog owned by the main window: the file and the format (the type picked; a typed extension of another
 // known format wins). Modal: call it posted, outside a widget event.
 bool askSaveFile(const std::string& name, fs::path& file, pio::Format& format) {
+#ifndef _WIN32
+    // Linux: the format is the chosen name's extension; the one picked last time is offered first (and added to a name
+    // without one); the first time it starts in Music.
+    static constexpr pio::Format kFormats[] = {pio::Format::M3U, pio::Format::CSV, pio::Format::XSPF, pio::Format::JSON};
+    static pio::Format last = pio::Format::M3U;
+    static fs::path lastFolder;
+    const std::wstring names[] = {tr(L"M3U8 çalma listesi (VLC, foobar2000, Winamp…)"), tr(L"CSV tablosu (Excel)"),
+                                  tr(L"XSPF çalma listesi"), tr(L"ShadeTube listesi (JSON)")};
+    ui::filedialog::Options o;
+    o.title = tr(L"Çalma listesini dışa aktar");
+    o.acceptLabel = tr(L"Dışa aktar");
+    o.fileName = safeFileName(name);
+    for (int pass = 0; pass < 2; ++pass)
+        for (size_t i = 0; i < 4; ++i)
+            if ((kFormats[i] == last) == (pass == 0))
+                o.filters.push_back({names[i], {L"*" + toWide(pio::extension(kFormats[i]))}});
+    o.defaultExtension = toWide(pio::extension(last)).substr(1);
+    if (!lastFolder.empty()) o.folder = lastFolder;
+    else if (const char* music = g_get_user_special_dir(G_USER_DIRECTORY_MUSIC)) o.folder = music;
+    file = ui::filedialog::save(ctx().window, o);
+    if (file.empty()) return false;
+    lastFolder = file.parent_path();
+    format = last;
+    if (const auto byExt = pio::formatFromPath(file)) format = *byExt;
+    else file += toWide(pio::extension(format));
+    last = format;
+    return true;
+#else
     static UINT lastType = 1;   // M3U8 first, then whatever was picked last time
     ComPtr<IFileSaveDialog> dlg;
     if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
@@ -150,12 +208,12 @@ bool askSaveFile(const std::string& name, fs::path& file, pio::Format& format) {
     else file += toWide(pio::extension(format));
     lastType = std::clamp<UINT>(type, 1, 4);
     return true;
+#endif
 }
 
 void showFileToast(const std::wstring& message, const fs::path& file) {
     ui::Toasts::show(ctx().window, message, ui::ToastKind::Success, tr(L"Dosyayı göster"), [file] {
-        const std::wstring arg = L"/select,\"" + file.wstring() + L"\"";
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        sysopen::reveal(file.wstring());
     });
 }
 
@@ -216,7 +274,7 @@ struct Prepared {
 
 std::string lowerPath(const std::wstring& p) {
     std::wstring w = fs::path(p).lexically_normal().wstring();
-    CharLowerBuffW(w.data(), static_cast<DWORD>(w.size()));
+    w = toLowerSimple(w);
     return toUtf8(w);
 }
 
@@ -468,8 +526,7 @@ void runImport(std::function<pio::Parsed(const CT&)> read, std::wstring source) 
     });
     async(
         Priority::High, g_life.ref(),
-        [read = std::move(read), api, matcher] {
-            const CT ct;
+        [read = std::move(read), api, matcher, ct = exitToken()] {
             return std::make_shared<Prepared>(prepare(read(ct), api, matcher, ct));
         },
         [source](Result<std::shared_ptr<Prepared>> r) {
@@ -484,6 +541,16 @@ void runImport(std::function<pio::Parsed(const CT&)> read, std::wstring source) 
 }
 
 void pickImportFile() {
+#ifndef _WIN32
+    ui::filedialog::Options o;
+    o.title = tr(L"Çalma listesi içe aktar");
+    o.acceptLabel = tr(L"İçe aktar");
+    o.filters = {{tr(L"Çalma listeleri (M3U, CSV, XSPF, JSON)"), {L"*.m3u", L"*.m3u8", L"*.csv", L"*.tsv", L"*.xspf", L"*.json", L"*.txt"}},
+                 {tr(L"Tüm dosyalar"), {L"*"}}};
+    const auto files = ui::filedialog::open(ctx().window, o);
+    if (files.empty()) return;
+    const std::wstring file = files[0].wstring();
+#else
     ComPtr<IFileOpenDialog> dlg;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
     FILEOPENDIALOGOPTIONS opts = 0;
@@ -500,6 +567,7 @@ void pickImportFile() {
     if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return;
     const std::wstring file = path;
     CoTaskMemFree(path);
+#endif
     importFile(file);
 }
 
@@ -559,6 +627,15 @@ struct ImportJob {
     ui::Dialog* dialog = nullptr;   // UI thread; null once it closed
     bool cancelled = false;         // UI thread: "Vazgeç" / Escape
 };
+
+std::vector<std::weak_ptr<ImportJob>>& liveJobs() {
+    static std::vector<std::weak_ptr<ImportJob>> jobs;
+    return jobs;
+}
+void cancelJob(ImportJob& job) {
+    job.cancelled = true;
+    job.cts.cancel();
+}
 
 // The progress dialog's content: the step, songs done / all and a 2 px progress line (Stats' import banner's look);
 // it repaints itself ~7 times a second until the job is done.
@@ -621,6 +698,9 @@ private:
 // "Vazgeç", fetches its cover, then shows the preview.
 void importService(const svc::Ref& ref, std::shared_ptr<svc::List> preRead) {
     auto job = std::make_shared<ImportJob>();
+    (void)exitToken();   // the exit hook cancels live jobs too
+    std::erase_if(liveJobs(), [](const auto& j) { return j.expired(); });
+    liveJobs().push_back(job);
     job->service = ref.service;
     job->kind = ref.kind;
     const catmatch::Catalog catalog = activeCatalog();
@@ -705,10 +785,10 @@ void playServiceTrack(const svc::Ref& ref) {
     toast(tr(L"Bağlantı açılıyor…"));
     async(
         Priority::High, g_life.ref(),
-        [ref, catalog, api] {
-            const svc::List l = svc::read(ref, svc::liveFetch());
+        [ref, catalog, api, ct = exitToken()] {
+            const svc::List l = svc::read(ref, svc::liveFetch(), {}, ct);
             catmatch::Counters c;
-            auto results = catmatch::matchAll(l.songs, catalog, api, c, {});
+            auto results = catmatch::matchAll(l.songs, catalog, api, c, ct);
             if (results.empty()) throw svc::Error(svc::Error::NotFound, "no song");
             return results.front();
         },
@@ -736,11 +816,11 @@ void openServiceAlbum(const svc::Ref& ref, bool importAlways) {
     };
     async(
         Priority::High, g_life.ref(),
-        [ref, catalog, api] {
+        [ref, catalog, api, ct = exitToken()] {
             Out o;
-            o.album = std::make_shared<svc::List>(svc::read(ref, svc::liveFetch()));
+            o.album = std::make_shared<svc::List>(svc::read(ref, svc::liveFetch(), {}, ct));
             try {
-                o.catalogId = catmatch::findAlbum(*o.album, catalog, api, {});
+                o.catalogId = catmatch::findAlbum(*o.album, catalog, api, ct);
             } catch (const std::exception& e) {
                 ST_LOG_WARN("transfer", "album lookup failed: {}", e.what());
             }
@@ -820,8 +900,7 @@ void exportList(What what, const std::string& id, const std::string& name) {
     toast(tr(L"Liste hazırlanıyor…"));
     async(
         Priority::High, g_life.ref(),
-        [api, uri, what, ytmList] {
-            const CT ct;
+        [api, uri, what, ytmList, ct = exitToken()] {
             if (ytmList) return ytm::playlistTracks(uri, 5000, ct);
             if (what == What::Album) {
                 auto album = source::album(api, uri, ct);

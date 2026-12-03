@@ -1,9 +1,13 @@
 #include "app/LyricsRender.h"
 
+#include "core/Utf.h"
 #include "gfx/Device.h"
 
 #include <algorithm>
 #include <cmath>
+#ifndef _WIN32
+#include <cstdlib>
+#endif
 
 namespace st::app::lyricsview {
 
@@ -17,6 +21,7 @@ constexpr int kBuildsPerFrame = 3;
 double g_budgetFrame = -1;
 int g_builds = 0;
 
+#ifdef _WIN32   // Linux lays the lines out as text each frame: no shapes to budget
 bool takeBuild() {
     if (ui::frame::now() != g_budgetFrame) {
         g_budgetFrame = ui::frame::now();
@@ -26,7 +31,9 @@ bool takeBuild() {
     ++g_builds;
     return true;
 }
+#endif
 
+#ifdef _WIN32
 // The karaoke fill's gradient (sung -> rest), kept while its colors stay; a device object, so the idle release drops it.
 struct FillBrush {
     ComPtr<ID2D1LinearGradientBrush> brush;
@@ -53,17 +60,19 @@ ID2D1LinearGradientBrush* fillBrush(ID2D1DeviceContext5* dc, const Color& sung, 
     }
     return g_fill.brush.Get();
 }
+#endif
 
-D2D1::Matrix3x2F localTransform(const Place& at) {
-    return D2D1::Matrix3x2F::Scale(at.scale, at.scale, {at.anchor.x, at.anchor.y}) *
-           D2D1::Matrix3x2F::Translation(at.origin.x, at.origin.y);
+gfx::Matrix localTransform(const Place& at) {
+    return gfx::Matrix::Scale(at.scale, at.scale, {at.anchor.x, at.anchor.y}) *
+           gfx::Matrix::Translation(at.origin.x, at.origin.y);
 }
 
 // The shape of `text` at `width`, built now if this frame's budget allows; nullptr = draw the layout instead.
 const gfx::TextShape* readyShape(Canvas& c, gfx::Text& text, gfx::TextShape& shape, float width, float maxZoom,
-                                 IDWriteTextLayout*& layout) {
+                                 gfx::TextLayout*& layout) {
     layout = text.layout(width);
     if (!layout) return nullptr;
+#ifdef _WIN32
     // Dev: SHADETUBE_LYRICS_SHAPES=0 draws the lines as text (A/B of quality and cost).
     static const bool shapes = [] {
         wchar_t v[8] = {};
@@ -79,9 +88,15 @@ const gfx::TextShape* readyShape(Canvas& c, gfx::Text& text, gfx::TextShape& sha
         shape.build(c.dc(), layout, px, maxZoom);
     }
     return shape.usable() ? &shape : nullptr;
+#else
+    // No shapes on Linux (gfx/TextShape.h): cairo draws the outlines with continuous antialiasing anyway.
+    (void)c, (void)shape, (void)maxZoom;
+    return nullptr;
+#endif
 }
 
 // The text fallback: unscaled as Canvas::text draws (on whole pixels), scaled under the same transform as the shape.
+#ifdef _WIN32
 void drawLayout(Canvas& c, IDWriteTextLayout* layout, const Place& at, ID2D1Brush* brush) {
     auto* dc = c.dc();
     if (std::abs(at.scale - 1.f) < 1e-4f) {
@@ -92,10 +107,34 @@ void drawLayout(Canvas& c, IDWriteTextLayout* layout, const Place& at, ID2D1Brus
     }
     D2D1_MATRIX_3X2_F cur;
     dc->GetTransform(&cur);
-    dc->SetTransform(localTransform(at) * *D2D1::Matrix3x2F::ReinterpretBaseType(&cur));
+    dc->SetTransform(localTransform(at) * *gfx::Matrix::ReinterpretBaseType(&cur));
     dc->DrawTextLayout({0, 0}, layout, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
     dc->SetTransform(cur);
 }
+#else
+// What a run of lyric text is painted with: a color, or the karaoke fill (sung -> rest from x0 to x1, layout x).
+struct Ink {
+    Color color{};
+    bool gradient = false;
+    float x0 = 0, x1 = 0;
+    Color sung{}, rest{};
+};
+
+void drawLayout(Canvas& c, gfx::TextLayout* layout, const Place& at, const Ink& ink) {
+    auto paint = [&](gfx::Point o) {
+        if (ink.gradient) c.textGradient(layout, o, ink.x0, ink.x1, ink.sung, ink.rest);
+        else c.textUnsnapped(layout, o, ink.color);
+    };
+    if (std::abs(at.scale - 1.f) < 1e-4f) {
+        const float s = c.scale();
+        paint({std::round(at.origin.x * s) / s, std::round(at.origin.y * s) / s});
+        return;
+    }
+    c.pushTransform(localTransform(at));
+    paint({0, 0});
+    c.popTransform();
+}
+#endif
 
 } // namespace
 
@@ -149,21 +188,27 @@ bool LineMotion::moving() const {
 
 void draw(Canvas& c, gfx::Text& text, gfx::TextShape& shape, float width, const Place& at, const Color& color, float maxZoom) {
     if (text.empty() || color.a <= 0.001f || width <= 0) return;
-    IDWriteTextLayout* layout = nullptr;
+    gfx::TextLayout* layout = nullptr;
+#ifdef _WIN32
     if (const auto* s = readyShape(c, text, shape, width, maxZoom, layout)) {
         s->draw(c, at.origin, c.solid(color), at.scale, at.anchor);
         return;
     }
     if (layout) drawLayout(c, layout, at, c.solid(color));
+#else
+    readyShape(c, text, shape, width, maxZoom, layout);
+    if (layout) drawLayout(c, layout, at, Ink{color});
+#endif
 }
 
 void drawFill(Canvas& c, gfx::Text& text, gfx::TextShape& shape, float width, const Place& at, std::span<const float> fill,
               const Color& sung, const Color& rest, float feather) {
     if (text.empty() || width <= 0) return;
-    IDWriteTextLayout* layout = nullptr;
+    gfx::TextLayout* layout = nullptr;
     const auto* s = readyShape(c, text, shape, width, 1.f, layout);
     if (!layout) return;
     feather = std::max(1.f, feather);
+#ifdef _WIN32
     auto brushFor = [&](size_t row) -> ID2D1Brush* {
         const float f = row < fill.size() ? fill[row] : -1e9f;
         if (f > 1e8f) return c.solid(sung);
@@ -178,14 +223,24 @@ void drawFill(Canvas& c, gfx::Text& text, gfx::TextShape& shape, float width, co
         for (size_t r = 0; r < s->rowCount(); ++r) s->drawRow(c, r, at.origin, brushFor(r), at.scale, at.anchor);
         return;
     }
-    // Text fallback (color emoji in the line): each row on its own, clipped to its band (horizontal edges only).
-    UINT32 count = 0;
-    layout->GetLineMetrics(nullptr, 0, &count);
-    std::vector<DWRITE_LINE_METRICS> lines(count);
-    if (count == 0 || FAILED(layout->GetLineMetrics(lines.data(), count, &count))) return;
+#else
+    (void)s;
+    auto brushFor = [&](size_t row) {
+        const float f = row < fill.size() ? fill[row] : -1e9f;
+        Ink ink{f > 0 ? sung : rest};
+        if (f <= 1e8f && f >= -1e8f) ink = {sung, true, f - feather * 0.5f, f + feather * 0.5f, sung, rest};
+        else ink.color = f > 1e8f ? sung : rest;
+        return ink;
+    };
+#endif
+    // Text fallback (color emoji in the line; every line on Linux): each row on its own, clipped to its band
+    // (horizontal edges only).
+    const auto lines = gfx::lineMetrics(layout);
+    const size_t count = lines.size();
+    if (count == 0) return;
     float top = 0;
     const float wide = 1e5f;
-    for (UINT32 r = 0; r < count; ++r) {
+    for (size_t r = 0; r < count; ++r) {
         const float y0 = at.origin.y + at.anchor.y + (top - at.anchor.y) * at.scale;
         const float y1 = at.origin.y + at.anchor.y + (top + lines[r].height - at.anchor.y) * at.scale;
         c.pushClip({-wide, r == 0 ? y0 - wide : y0, wide * 2, (r == 0 ? wide : 0) + (r + 1 == count ? wide : 0) + y1 - y0});
@@ -195,15 +250,139 @@ void drawFill(Canvas& c, gfx::Text& text, gfx::TextShape& shape, float width, co
     }
 }
 
+// ---- The karaoke fill ------------------------------------------------------------------------------------------------
+
+namespace {
+
+std::vector<gfx::HitTestMetrics> rangeBoxes(gfx::TextLayout* layout, uint32_t pos, uint32_t len) {
+    if (!layout || len == 0) return {};
+    return gfx::hitTestRange(layout, pos, len);
+}
+
+float widthOf(const std::vector<gfx::HitTestMetrics>& boxes) {
+    float w = 0;
+    for (const auto& b : boxes) w += b.width;
+    return w;
+}
+
+// `sweep` DIPs of the text's boxes (one per visual row, in reading order) -> each row's fill x.
+bool rowsFromSweep(gfx::TextLayout* layout, const std::vector<gfx::HitTestMetrics>& boxes, float sweep,
+                   std::vector<float>& fill) {
+    fill.clear();
+    const auto metrics = gfx::lineMetrics(layout);
+    const size_t rows = metrics.size();
+    if (rows == 0) return false;
+    fill.assign(rows, -1e9f);
+    float acc = 0;
+    for (const auto& b : boxes) {
+        float top = 0;
+        size_t row = 0;
+        for (; row + 1 < rows && top + metrics[row].height * 0.5f < b.top; ++row) top += metrics[row].height;
+        const float cover = std::clamp(sweep - acc, 0.f, b.width);
+        if (cover >= b.width - 0.01f) fill[row] = std::max(fill[row], 1e9f);
+        else if (cover > 0) fill[row] = std::max(fill[row], b.left + cover);
+        acc += b.width;
+    }
+    return true;
+}
+
+} // namespace
+
+std::vector<TimedRange> wordRanges(const std::vector<lyrics::Word>& words, int lineEnd) {
+    std::vector<TimedRange> out;
+    out.reserve(words.size());
+    uint32_t at = 0;
+    for (size_t k = 0; k < words.size(); ++k) {
+        const std::wstring w = toWide(words[k].text);
+        uint32_t len = static_cast<uint32_t>(w.size());
+        while (len > 0 && (w[len - 1] == L' ' || w[len - 1] == L'\t')) --len;   // the space after it is not sung
+        TimedRange r{at, len, words[k].timeMs, words[k].endMs};
+        if (r.t1 <= r.t0) {
+            const int next = k + 1 < words.size() ? words[k + 1].timeMs : -1;
+            r.t1 = next > r.t0 ? next : std::min(std::max(lineEnd, r.t0 + 1), r.t0 + std::max(400, static_cast<int>(len) * 110));
+        }
+        out.push_back(r);
+        at += static_cast<uint32_t>(w.size());
+    }
+    return out;
+}
+
+int lineEnd(const lyrics::Line& line, int next) {
+    if (line.endMs > line.timeMs) return line.endMs;
+    if (next > line.timeMs) return next;
+    return line.timeMs + 8000;
+}
+
+bool fillRows(gfx::TextLayout* layout, uint32_t len, std::span<const TimedRange> words, int posMs, bool steps,
+              std::vector<float>& fill) {
+    fill.clear();
+    if (!layout || len == 0) return false;
+    const auto boxes = rangeBoxes(layout, 0, len);
+    if (boxes.empty()) return false;
+    float sweep = 0;
+    for (const auto& w : words) {
+        if (posMs < w.t0 || w.start >= len) break;
+        const uint32_t wl = std::min(w.len, len - w.start);
+        const float before = widthOf(rangeBoxes(layout, 0, w.start));
+        const float own = widthOf(rangeBoxes(layout, w.start, wl));
+        float frac = 1.f;
+        if (!steps && w.t1 > w.t0) frac = std::clamp(static_cast<float>(posMs - w.t0) / static_cast<float>(w.t1 - w.t0), 0.f, 1.f);
+        sweep = before + frac * own;
+    }
+    return rowsFromSweep(layout, boxes, sweep, fill);
+}
+
+bool sweepRows(gfx::TextLayout* layout, uint32_t len, float frac, std::vector<float>& fill) {
+    fill.clear();
+    if (!layout || len == 0) return false;
+    const auto boxes = rangeBoxes(layout, 0, len);
+    if (boxes.empty()) return false;
+    return rowsFromSweep(layout, boxes, widthOf(boxes) * std::clamp(frac, 0.f, 1.f), fill);
+}
+
+int nextWordStart(std::span<const TimedRange> words, int posMs) {
+    for (const auto& w : words)
+        if (w.t0 > posMs) return w.t0;
+    return -1;
+}
+
+bool singing(std::span<const TimedRange> words, int posMs) {
+    return !words.empty() && posMs >= words.front().t0 - 50 && posMs <= words.back().t1 + 50;
+}
+
+gfx::TextAlign voiceAlign(lyrics::Voice v, bool duet, gfx::TextAlign normal, gfx::TextAlign both) {
+    if (!duet) return normal;
+    switch (v) {
+    case lyrics::Voice::One: return gfx::TextAlign::Leading;
+    case lyrics::Voice::Two: return gfx::TextAlign::Trailing;
+    case lyrics::Voice::Both: return both;
+    }
+    return normal;
+}
+
+float anchorX(gfx::TextAlign a, float width) {
+    switch (a) {
+    case gfx::TextAlign::Center: return width * 0.5f;
+    case gfx::TextAlign::Trailing: return width;
+    default: return 0;
+    }
+}
+
 // ---- SubLines ----------------------------------------------------------------------------------------------------------
 
 void SubLines::set(const std::vector<std::wstring>& lines, const gfx::TextStyle& style, gfx::TextAlign align) {
+    set(lines, style, std::vector<gfx::TextAlign>(lines.size(), align));
+}
+
+void SubLines::set(const std::vector<std::wstring>& lines, const gfx::TextStyle& style, const std::vector<gfx::TextAlign>& align) {
     clear();
     gfx::TextOptions wrap;
     wrap.wrap = true;
-    wrap.align = align;
     text_.reserve(lines.size());
-    for (const auto& l : lines) text_.emplace_back(l, style, wrap);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        wrap.align = i < align.size() ? align[i] : gfx::TextAlign::Leading;
+        text_.emplace_back(lines[i], style, wrap);
+    }
     shape_.resize(lines.size());
     h_.assign(lines.size(), -1.f);
 }
@@ -236,6 +415,15 @@ float SubLines::height(size_t i, float width) {
 void SubLines::draw(Canvas& c, size_t i, float width, const Place& at, const Color& color) {
     if (has(i)) lyricsview::draw(c, text_[i], shape_[i], width, at, color);
 }
+
+void SubLines::drawFill(Canvas& c, size_t i, float width, const Place& at, std::span<const float> fill, const Color& sung,
+                        const Color& rest, float feather) {
+    if (has(i)) lyricsview::drawFill(c, text_[i], shape_[i], width, at, fill, sung, rest, feather);
+}
+
+gfx::TextLayout* SubLines::layout(size_t i, float width) { return has(i) ? text_[i].layout(width) : nullptr; }
+
+uint32_t SubLines::length(size_t i) const { return has(i) ? static_cast<uint32_t>(text_[i].text().size()) : 0; }
 
 void SubLines::release(size_t i) {
     if (i >= text_.size()) return;

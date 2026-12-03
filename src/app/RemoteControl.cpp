@@ -9,6 +9,7 @@
 // change (a playerChangedHooks entry, coalesced per UI turn), "pos" once a second only while a phone has the event
 // stream open (the server's tick), with the synced lyrics line when the lyrics are at hand.
 #include "app/AppContext.h"
+#include "app/Casting.h"
 #include "app/Commands.h"
 #include "app/InternetRadio.h"
 #include "app/LyricsService.h"
@@ -47,6 +48,10 @@
 #include <fstream>
 #include <memory>
 #include <unordered_map>
+
+#ifndef _WIN32
+#include "app/WinCompat_linux.h"
+#endif
 
 namespace st::app {
 
@@ -447,6 +452,7 @@ private:
         s.accentDark = {hex(dark.base), hex(dark.onAccent)};
         s.accentLight = {hex(light.base), hex(light.onAccent)};
         s.contextName = toUtf8(p->context().name);
+        if (cast::link() == cast::Link::Connected) s.castDevice = toUtf8(cast::deviceName());
         return s;
     }
 
@@ -785,7 +791,7 @@ private:
             const auto size = std::filesystem::file_size(path, ec);
             std::string data;
             if (!ec && size > 0 && size <= kMaxCoverBytes) {
-                std::ifstream f(path, std::ios::binary);
+                std::ifstream f(std::filesystem::path(path), std::ios::binary);
                 data.resize(static_cast<size_t>(size));
                 if (!f.read(data.data(), static_cast<std::streamsize>(data.size()))) data.clear();
             }
@@ -918,8 +924,7 @@ private:
         const float m = static_cast<float>(px) / s;   // one module in DIPs: a whole number of device pixels
         const float side = m * static_cast<float>(modules);
         // Snap the origin to a device pixel (the scroll offset and parents may leave fractions).
-        D2D1_MATRIX_3X2_F t{};
-        c.dc()->GetTransform(&t);
+        const gfx::Matrix t = c.transform();
         const float cx = area.x + (area.w - side) * 0.5f, cy = area.y + (area.h - side) * 0.5f;
         const float x0 = std::round((cx + t._31) * s) / s - t._31;
         const float y0 = std::round((cy + t._32) * s) / s - t._32;
@@ -975,9 +980,15 @@ void buildRemoteSection(ui::Column* c, const std::function<void()>& rebuild) {
     rc.onChanged = rebuild;   // a phone paired / connected / went away: the section follows
     auto& s = Settings::get();
     settingsToggle(c, tr(L"Telefondan kumanda"),
+#ifdef _WIN32
                    tr(L"Telefonunun tarayıcısından çalan şarkıyı, sırayı ve sesi yönet; bilgisayarında ara ve çal. Uygulama "
                       L"yüklemen gerekmez, telefon ve bilgisayar aynı ağda olmalı. İlk açılışta Windows Güvenlik Duvarı "
                       L"izin isteyebilir: özel ağlar için izin ver."),
+#else
+                   tr(L"Telefonunun tarayıcısından çalan şarkıyı, sırayı ve sesi yönet; bilgisayarında ara ve çal. Uygulama "
+                      L"yüklemen gerekmez, telefon ve bilgisayar aynı ağda olmalı. Bir güvenlik duvarı (ufw, firewalld) "
+                      L"kullanıyorsan yerel ağdan gelen bağlantılara izin ver."),
+#endif
                    s.remoteEnabled, [rebuild](bool v) {
                        Settings::get().remoteEnabled = v;
                        RemoteControl::get().apply();

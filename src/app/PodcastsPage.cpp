@@ -11,9 +11,11 @@
 #include "app/CollapsingHeader.h"
 #include "app/PageWidgets.h"
 #include "app/Pages.h"
+#include "app/PodcastExtras.h"
 #include "app/Podcasts.h"
 #include "app/PodcastsSpotify.h"
 #include "app/Source.h"
+#include "app/SystemOpen.h"
 #include "app/Updater.h"
 #include "player/Player.h"
 #include "core/I18n.h"
@@ -27,7 +29,11 @@
 #include "ui/TextBox.h"
 #include "ui/Window.h"
 
+#ifdef _WIN32
 #include <shellapi.h>
+#else
+#include "app/WinCompat_linux.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -78,8 +84,13 @@ bool allowLocal(const std::string& feedUrl) {
 
 int yearOf(int64_t unix) {
     tm t{};
+#ifdef _WIN32
     const __time64_t tt = unix;
     if (_localtime64_s(&t, &tt) != 0) return 0;
+#else
+    const time_t tt = static_cast<time_t>(unix);
+    if (!localtime_r(&tt, &t)) return 0;
+#endif
     return t.tm_year + 1900;
 }
 
@@ -748,6 +759,9 @@ private:
         std::wstring line = toWide(show_.author);
         const std::wstring count = i18n::plural(L"{} bölüm", static_cast<int>(show_.episodes.size()));
         line += line.empty() ? count : L" · " + count;
+        // The listening time Sessizliği kısalt has saved in this show (app/PodcastExtras).
+        if (const int64_t saved = podcast::store().showPrefs(show_.feedUrl).savedMs; saved >= 10000)
+            line += L" · " + i18n::format(tr(L"sessizlik kısaltmayla {} kazanıldı"), {podcast::formatSavedTime(saved)});
         line_ = gfx::Text(line, type::body);
         sortW_ = gfx::Text(tr(L"SIRALA"), type::monoLabel).measure().w;
     }
@@ -1297,10 +1311,36 @@ private:
                                  podcast::Client::shared().dropCachedFeed(show_.feedUrl);
                                  build();
                              }});
+            // Speech processing for this show (app/PodcastExtras): the general setting, or on / off just here.
+            items.push_back(ui::MenuItem::sep());
+            for (const bool trim : {true, false}) {
+                ui::MenuItem item{trim ? tr(L"Sessizliği kısalt") : tr(L"Ses netleştirme"), trim ? "clock" : "equalizer", L"", {}};
+                item.submenu = [feed = show_.feedUrl, trim] {
+                    const auto prefs = podcast::store().showPrefs(feed);
+                    const int cur = trim ? prefs.trimSilence : prefs.voiceBoost;
+                    const bool general = trim ? Settings::get().podcastTrimSilence : Settings::get().podcastVoiceBoost;
+                    auto set = [feed, trim](int v) {
+                        return [feed, trim, v] {
+                            const auto p = podcast::store().showPrefs(feed);
+                            podcast::store().setShowSpeech(feed, trim ? v : p.trimSilence, trim ? p.voiceBoost : v);
+                            podcast::applySpeechSettings();
+                        };
+                    };
+                    std::vector<ui::MenuItem> sub;
+                    sub.push_back({i18n::format(tr(L"Genel ayar ({})"), {general ? tr(L"açık") : tr(L"kapalı")}), "", L"", set(-1)});
+                    sub.push_back({tr(L"Bu programda açık"), "", L"", set(1)});
+                    sub.push_back({tr(L"Bu programda kapalı"), "", L"", set(0)});
+                    sub[0].checked = cur < 0;
+                    sub[1].checked = cur == 1;
+                    sub[2].checked = cur == 0;
+                    return sub;
+                };
+                items.push_back(std::move(item));
+            }
             if (!spotifyUri_.empty()) {   // opened as a Spotify show: this feed is the directory's match for it
                 items.push_back(ui::MenuItem::sep());
                 items.push_back({tr(L"Spotify'da aç"), "external-link", L"", [url = spotifyshows::webUrl(spotifyUri_)] {
-                                     ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                                     sysopen::url(url);
                                  }});
                 items.push_back({tr(L"Yanlış podcast mi?"), "swap-match", L"", [this] {
                                      spotifyshows::reject(spotifyUri_);
@@ -1459,7 +1499,7 @@ private:
             c->add<ui::Label>(tr(L"Dizinin önerdiği eşleşmeyi yanlış olarak işaretledin."), type::caption, ui::Tone::Tertiary);
         auto* row = c->add<ui::Box>();
         auto* open = row->add<Button>(ButtonKind::Secondary, tr(L"Spotify'da aç"), "external-link");
-        open->onClick = [url = spotifyshows::webUrl(spotifyUri_)] { ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL); };
+        open->onClick = [url = spotifyshows::webUrl(spotifyUri_)] { sysopen::url(url); };
         if (!name.empty()) {
             auto* search = row->add<Button>(ButtonKind::Ghost, tr(L"Apple Podcasts'ta ara"), "search");
             search->onClick = [q = info->name] { ctx().router->navigate({RouteKind::Podcasts, "search:" + q}); };
@@ -1613,7 +1653,7 @@ public:
                          }});
         if (podcast::isHttpUrl(show.link)) {
             const std::wstring url = toWide(show.link);
-            items.push_back({tr(L"Web sitesini aç"), "external-link", L"", [url] { ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }});
+            items.push_back({tr(L"Web sitesini aç"), "external-link", L"", [url] { sysopen::url(url); }});
         }
         items.push_back({tr(L"RSS adresini kopyala"), "link", L"", [url = show.feedUrl] {
                              copyText(toWide(url));
@@ -1862,7 +1902,11 @@ void devPlayEpisode(const std::string& spec) {
         const std::string digits = url.substr(at + 1);
         if (!std::all_of(digits.begin(), digits.end(), [](char ch) { return ch >= '0' && ch <= '9'; })) return -1;
         url.resize(at);
+#ifdef _WIN32
         return _atoi64(digits.c_str());
+#else
+        return std::strtoll(digits.c_str(), nullptr, 10);
+#endif
     };
     const int64_t seekSec = takeNumber('@');
     const int64_t index = std::max<int64_t>(0, takeNumber('#'));
@@ -1909,8 +1953,10 @@ void initPodcasts() {
             };
             return d;
         }
+        // Streamed with the podcast client's User-Agent, like downloads (Buzzsprout's CDN refuses browser-like ones).
         d.url = e->url;
         d.mimeType = podcast::mimeFor(*e);
+        d.userAgent = podcast::Client::shared().userAgent();
         d.resolve = [url = e->url, mime = d.mimeType, local = allowLocal(e->feedUrl)](const YoutubeExplode::CancellationToken& ct) {
             const auto m = podcast::Client::shared().resolveMedia(url, local, ct);
             player::Player::DirectStream out;
@@ -1920,6 +1966,7 @@ void initPodcasts() {
             probe.url = m.url;
             out.mimeType = mime.empty() ? podcast::mimeFor(probe) : mime;
             out.contentLength = m.length;
+            out.userAgent = podcast::Client::shared().userAgent();
             return out;
         };
         return d;
@@ -1967,6 +2014,29 @@ void initPodcasts() {
     // The sidebar badge and the player bar follow subscription changes made on the pages.
     static auto owner = std::make_shared<char>();
     podcast::store().subscribe(owner, [] { Dispatcher::post([] { repaint(); }); });
+    // Chapters, transcripts and the speech settings of the playing episode (app/PodcastExtras).
+    podcast::initPodcastExtras();
+    // Dev: SHADETUBE_PLAY_EPISODE=<feed url>[|<n>] plays the feed's n-th episode (newest first, default 0) at startup
+    // (screenshots of an episode's chapters / transcript; a public feed, as from the pages).
+    wchar_t dev[2048] = {};
+    if (GetEnvironmentVariableW(L"SHADETUBE_PLAY_EPISODE", dev, 2048) > 0) {
+        std::string v = toUtf8(dev);
+        size_t n = 0;
+        if (const size_t bar = v.rfind('|'); bar != std::string::npos) {
+            n = static_cast<size_t>(std::max(0, std::atoi(v.c_str() + bar + 1)));
+            v.resize(bar);
+        }
+        static Lifetime devLife;
+        async(Priority::High, devLife.ref(), [v] { return podcast::Client::shared().feed(v, false, false); },
+              [n](Result<Show> r) {
+                  if (!r || r->episodes.empty()) {
+                      ST_LOG_WARN("podcasts", "SHADETUBE_PLAY_EPISODE: no feed ({})", r ? std::string("empty") : r.errorMessage());
+                      return;
+                  }
+                  podcast::store().remember(r->episodes);
+                  playEpisode(r->episodes[std::min(n, r->episodes.size() - 1)]);
+              });
+    }
 }
 
 std::unique_ptr<Page> makePodcastsPage(const std::string& id) { return std::make_unique<PodcastsPage>(id); }

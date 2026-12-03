@@ -22,6 +22,9 @@
 // program holds open without delete sharing is reported as in use. The playing file is fine: the audio engine opens
 // it with FILE_SHARE_DELETE and memory-maps it, and ReplaceFileW keeps that mapping on the old data, so playback
 // continues uninterrupted.
+// Linux: the temporary is a dot file that takes the original's permissions (and owner where allowed), is fsync'ed and
+// swapped in with rename(2), which replaces the name atomically (whoever has the original open keeps its data); a
+// file without write permission counts as read-only; a symbolic link has its target rewritten.
 //
 // Blocking file I/O: call from a worker thread.
 #include <cstdint>
@@ -49,6 +52,9 @@ struct Tags {
     std::string title, artist, album, albumArtist, genre;   // UTF-8; several artists are joined with "; "
     int track = 0, trackTotal = 0, disc = 0, discTotal = 0, year = 0;   // 0 = none
     int bpm = 0;                                             // tempo (ID3 TBPM, MP4 tmpo, Vorbis BPM), 0 = none
+    // musical key as the file writes it ("Am", "8A"...; audio/KeyNotation parses it): ID3 TKEY, Vorbis INITIALKEY (or
+    // KEY), MP4 freeform ----:com.apple.iTunes:initialkey; "" = none
+    std::string key;
     std::optional<Picture> cover;                            // the front cover (else the first picture)
     bool operator==(const Tags&) const = default;
 };
@@ -65,6 +71,7 @@ ReadResult read(const std::filesystem::path& file);
 struct Edit {
     std::optional<std::string> title, artist, album, albumArtist, genre;
     std::optional<int> track, disc, year, bpm;
+    std::optional<std::string> key;   // written as given (the app writes the TKEY form: "Am", "F#", "Ebm")
     enum class Cover { Keep, Set, Remove };
     Cover cover = Cover::Keep;
     Picture picture;   // for Cover::Set (front cover)

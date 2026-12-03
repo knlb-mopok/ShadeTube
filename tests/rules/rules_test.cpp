@@ -11,12 +11,15 @@
 //   incremental  an identical slice is no change, replacing one slice merges once, play counts / liked / downloaded /
 //                BPM facts without a merge, revisions per dependency, depsOf
 //   bpm          the store: ids, video, song key, tag over analysis, file stamps, JSON round trip, clearing analyses
+//   genre        the Tür field: contains / is / is not / does not contain over a song's genres ("Hip-Hop" == "hip hop"),
+//                unknown genres never match, the genre source asked per copy, refreshGenres without a merge, depsOf
 //   timing       5 000 and 50 000 songs: prepare, merge, evaluate, memory
 //   rules_test
 #include "app/BpmStore.h"
 #include "app/RuleLists.h"
+#include "audio/KeyNotation.h"
 
-#include <windows.h>
+#include "../TestEnv.h"
 
 #include <algorithm>
 #include <chrono>
@@ -87,6 +90,22 @@ Definition def(std::vector<Rule> rules, bool any = false) {
 Rule rule(Field f, Op o, std::string text = {}, double a = 0, double b = 0) { return {f, o, std::move(text), a, b}; }
 
 Context ctx() { return {kNow, kNow / kDay, "list"}; }
+
+// Keys, tempos and energies for a few of library()'s songs (Run 8A, Sprint 9A, Istanbul 8B, Gülpembe 3B without a tempo).
+MusicFacts music(const catalog::Track& t, const std::wstring&) {
+    MusicFacts m;
+    auto set = [&](float bpm, const char* key, float energy) {
+        m.bpm = bpm;
+        m.key = st::audio::key::parse(key);
+        m.keyConfidence = 0.8f;
+        m.energy = energy;
+    };
+    if (t.name == "Run") set(162, "8A", 0.8f);
+    if (t.name == "Sprint") set(174.6f, "9A", 0.9f);
+    if (t.name == "Istanbul") set(96, "8B", 0.3f);
+    if (t.name == "Gülpembe") set(0, "3B", 0.4f);
+    return m;
+}
 
 std::vector<std::string> names(Pool& p, const Result& r) {
     std::vector<std::string> out;
@@ -290,6 +309,23 @@ void testRules() {
     }
     CHECK(nameSet(p, def({rule(Field::Title, Op::Contains, "  ")})).size() == 7);   // no value yet: ignored
     CHECK(!valid(rule(Field::Bpm, Op::Contains)) && valid(rule(Field::Bpm, Op::Unknown)) && !valid(rule(Field::Catalog, Op::In, "mars")));
+    {   // The musical key ("Ton"): is, compatible (Camelot neighbours: the same number ±1, the other letter), known.
+        Pool q = library();
+        q.setMusic(music);
+        CHECK(nameSet(q, def({rule(Field::Key, Op::Is, "Am")})) == S{"Run"});
+        CHECK(nameSet(q, def({rule(Field::Key, Op::Is, "8A")})) == S{"Run"});
+        CHECK(nameSet(q, def({rule(Field::Key, Op::Compatible, "8A")})) == (S{"Run", "Sprint", "Istanbul"}));
+        CHECK(nameSet(q, def({rule(Field::Key, Op::Compatible, "Db")})) == S{"Gülpembe"});
+        CHECK(nameSet(q, def({rule(Field::Key, Op::Known)})).size() == 4 && nameSet(q, def({rule(Field::Key, Op::Unknown)})).size() == 3);
+        CHECK(nameSet(q, def({rule(Field::Bpm, Op::Known)})).size() == 3);   // setMusic carries the tempo too
+        CHECK(!valid(rule(Field::Key, Op::Is, "H#")) && !valid(rule(Field::Key, Op::Is)) && valid(rule(Field::Key, Op::Is, "8A")) &&
+              valid(rule(Field::Key, Op::Unknown)) && !valid(rule(Field::Key, Op::Contains, "Am")));
+        CHECK((depsOf(def({rule(Field::Key, Op::Known)})) & DepBpm) != 0);
+        Definition kd = def({rule(Field::Key, Op::Compatible, "Am")});
+        kd.sort = SortKey::Flow;
+        const auto back = fromJson(toJson(kd));
+        CHECK(back && *back == kd && toJson(kd).dump().find("\"compatible\"") != std::string::npos);
+    }
     {
         Definition d = def({});
         d.sources = LocalFiles;
@@ -355,6 +391,27 @@ void testOrder() {
         for (const auto& n : a)
             if (n == "BİR" || n == "Istanbul") filtered.push_back(n);
         CHECK(sub == filtered);
+    }
+    // The key (Camelot order, unknown last) and the flow order (deterministic; unknown last; a limit keeps the newest).
+    {
+        Pool q = library();
+        q.setMusic(music);
+        Definition k = def({});
+        k.sort = SortKey::Key;
+        k.descending = false;
+        auto kr = names(q, evaluate(k, q, ctx()));
+        CHECK(kr.size() == 7 && kr[0] == "Gülpembe" && kr[1] == "Run" && kr[2] == "Istanbul" && kr[3] == "Sprint");
+        k.descending = true;
+        kr = names(q, evaluate(k, q, ctx()));
+        CHECK(kr[0] == "Sprint" && kr[3] == "Gülpembe");
+        k.sort = SortKey::Flow;
+        const auto f1 = names(q, evaluate(k, q, ctx()));
+        CHECK(f1.size() == 7 && f1 == names(q, evaluate(k, q, ctx())));
+        CHECK(std::set<std::string>(f1.begin(), f1.begin() + 4) == (std::set<std::string>{"Run", "Sprint", "Istanbul", "Gülpembe"}));
+        k.limit = Limit::Songs;
+        k.limitValue = 3;   // the newest three: BİR (3 days), Run and Sprint (5 days); BİR knows nothing: last
+        const auto f2 = names(q, evaluate(k, q, ctx()));
+        CHECK(f2.size() == 3 && f2[2] == "BİR" && std::set<std::string>(f2.begin(), f2.begin() + 2) == (std::set<std::string>{"Run", "Sprint"}));
     }
     // Limits.
     d.sort = SortKey::Title;
@@ -438,6 +495,50 @@ void testIncremental() {
     CHECK(depsOf(rnd) == (DepSongs | DepPlays));
 }
 
+// ---- genre -----------------------------------------------------------------------------------------------------------
+
+void testGenre() {
+    std::printf("genre\n");
+    using S = std::set<std::string>;
+    CHECK(genreFold("  Hip-Hop_ ") == L"hip hop" && genreFold("R&B") == L"r&b" && genreFold("Drum  and   Bass") == L"drum and bass");
+    CHECK(opsFor(Field::Genre).size() == 4 && !valid(rule(Field::Genre, Op::StartsWith, "x")) && !valid(rule(Field::Genre, Op::Is, " ")));
+    Pool p = library();
+    int asked = 0;
+    // As GenreLookup answers: a local file by its tag, the others by their first artist; "Old Song" is unknown.
+    p.setGenres([&asked](const catalog::Track& t) -> std::vector<std::string> {
+        ++asked;
+        if (t.id == "local:bb") return {"Electronic"};
+        const std::string a = t.artists.empty() ? std::string() : t.artists[0].name;
+        if (a == "Tarkan" || a == "TARKAN") return {"Pop", "Turkish Pop"};
+        if (a == "Runner") return {"Hip-Hop"};
+        if (a == "Barış Manço") return {"Anadolu Rock", "Rock"};
+        return {};
+    });
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::Contains, "rock")})) == S{"Gülpembe"});
+    CHECK(asked > 0);   // asked at the merge (setGenres before it only stores the source)
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::Is, "hip hop")})) == (S{"Run", "Sprint"}));
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::Is, "HIP-HOP")})) == (S{"Run", "Sprint"}));
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::Is, "pop")})) == (S{"BİR", "Şımarık"}));
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::Is, "turkish  pop")})) == (S{"BİR", "Şımarık"}));
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::Is, "rock")})) == S{"Gülpembe"});
+    // "is not" / "does not contain": songs whose genres are known and none matches (Old Song's are not known).
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::IsNot, "pop")})) == (S{"Gülpembe", "Run", "Sprint", "Istanbul"}));
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::NotContains, "rock")})) == (S{"BİR", "Şımarık", "Run", "Sprint", "Istanbul"}));
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::Contains, "jazz")})).empty());
+    // Combined with other fields.
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::Contains, "pop"), rule(Field::Title, Op::Contains, "bir")})) == S{"BİR"});   // the file plays
+    // A new genre source: the revision moves without a merge, the answer changes.
+    const uint64_t m = p.merges(), g0 = p.revision(DepGenre);
+    p.setGenres([](const catalog::Track& t) -> std::vector<std::string> {
+        return t.name == "Old Song" ? std::vector<std::string>{"Jazz"} : std::vector<std::string>{};
+    });
+    CHECK(p.revision(DepGenre) == g0 + 1 && p.merges() == m);
+    CHECK(nameSet(p, def({rule(Field::Genre, Op::Contains, "jazz")})) == S{"Old Song"});
+    CHECK(depsOf(def({rule(Field::Genre, Op::Is, "pop")})) == (DepSongs | DepGenre));
+    // JSON: the field keeps its name.
+    CHECK(std::string(fieldName(Field::Genre)) == "genre" && fieldFromName("genre") == Field::Genre);
+}
+
 // ---- bpm store -------------------------------------------------------------------------------------------------------
 
 void testBpmStore() {
@@ -477,10 +578,60 @@ void testBpmStore() {
     bpm::Store f = s;
     CHECK(f.forget({"local:aa"}) && !f.current("local:aa", 0) && f.of("local:aa", "", L"") == 0 && !f.forget({"local:aa"}));
     CHECK(f.put({150, bpm::Source::Analysis, 0.5f, kNow, 0, {"local:aa"}, {}}) && f.of("local:aa", "", L"") == 150);
+    // The musical key and the energy next to the tempo.
+    {
+        bpm::Store k;
+        bpm::Entry a{120, bpm::Source::Analysis, 0.6f, kNow, bpm::stampOf(5, 5), {"local:k"}, {}};
+        a.musicalKey = 21;   // A minor
+        a.keyFrom = bpm::KeyFrom::Analysis;
+        a.keyConfidence = 0.8f;
+        a.energy = 0.4f;
+        CHECK(k.put(a) && !k.put(a));
+        auto m = k.music("local:k", "", L"");
+        CHECK(m.bpm == 120 && m.key == 21 && std::abs(m.keyConfidence - 0.8f) < 1e-6f && std::abs(m.energy - 0.4f) < 1e-6f && m.keyLooked);
+        CHECK(k.keyCurrent("local:k", bpm::stampOf(5, 5)) && !k.keyCurrent("local:k", bpm::stampOf(5, 6)));
+        // An entry of 0.12 (no key looked at): current for its tempo, not for its key.
+        CHECK(k.put({100, bpm::Source::Analysis, 0.5f, kNow, 0, {"local:old"}, {}}));
+        CHECK(k.current("local:old", 0) && !k.keyCurrent("local:old", 0) && !k.music("local:old", "", L"").keyLooked);
+        // Analysed, no key found: looked at, none.
+        bpm::Entry n{90, bpm::Source::Analysis, 0.5f, kNow, 0, {"local:none"}, {}};
+        n.keyFrom = bpm::KeyFrom::Analysis;
+        CHECK(k.put(n) && k.keyCurrent("local:none", 0) && k.music("local:none", "", L"").key == -1 && k.music("local:none", "", L"").keyLooked);
+        // The same file's tempo again without a key keeps its key.
+        CHECK(!k.put({120, bpm::Source::Analysis, 0.6f, kNow, bpm::stampOf(5, 5), {"local:k"}, {}}) && k.music("local:k", "", L"").key == 21);
+        // A tempo tag holds its id; a later analysis' key and energy land on it.
+        CHECK(k.put({170, bpm::Source::Tag, 1, kNow, bpm::stampOf(7, 7), {"local:t"}, {}}));
+        bpm::Entry an{150, bpm::Source::Analysis, 0.5f, kNow, bpm::stampOf(7, 7), {"local:t"}, {}};
+        an.musicalKey = 3;
+        an.keyFrom = bpm::KeyFrom::Analysis;
+        an.keyConfidence = 0.7f;
+        an.energy = 0.7f;
+        CHECK(k.put(an));
+        m = k.music("local:t", "", L"");
+        CHECK(m.bpm == 170 && m.key == 3 && std::abs(m.energy - 0.7f) < 1e-6f && k.keyCurrent("local:t", bpm::stampOf(7, 7)));
+        // A key tag beats the analysis' key; the analysis' energy still lands.
+        CHECK(k.putKey({"local:t"}, 5, bpm::KeyFrom::Tag, 0, -1) && k.music("local:t", "", L"").key == 5);
+        CHECK(k.putKey({"local:t"}, 7, bpm::KeyFrom::Analysis, 0.9f, 0.2f) && k.music("local:t", "", L"").key == 5 &&
+              std::abs(k.music("local:t", "", L"").energy - 0.2f) < 1e-6f && k.music("local:t", "", L"").keyConfidence == 1);
+        CHECK(!k.putKey({"local:t"}, 7, bpm::KeyFrom::Analysis, 0.9f, 0.2f) && !k.putKey({"nobody"}, 1, bpm::KeyFrom::Tag, 1, -1));
+        CHECK(k.knownKeys() == 2);
+        // JSON round trip: key, source, confidence, energy; "y": "" = looked at, none.
+        const auto kb = bpm::Store::fromJson(nlohmann::json::parse(k.toJson().dump()));
+        CHECK(kb.music("local:k", "", L"").key == 21 && std::abs(kb.music("local:k", "", L"").keyConfidence - 0.8f) < 0.006f &&
+              std::abs(kb.music("local:k", "", L"").energy - 0.4f) < 0.006f && kb.byId("local:t")->keyFrom == bpm::KeyFrom::Tag &&
+              kb.music("local:t", "", L"").key == 5 && kb.keyCurrent("local:none", 0) && !kb.keyCurrent("local:old", 0));
+        CHECK(bpm::Store::fromJson(nlohmann::json::parse(R"({"v":1,"e":[{"b":128,"i":["x"],"y":"8A","ys":"t"}]})")).music("x", "", L"").key == 21);
+        // Forgetting the analyses keeps the tag's key.
+        bpm::Store kc = k;
+        kc.clearAnalysis();
+        CHECK(kc.music("local:t", "", L"").key == 5 && kc.music("local:t", "", L"").energy < 0 && kc.music("local:k", "", L"").key == -1);
+        CHECK(bpm::keyLabel(21, true) == L"8A" && bpm::keyLabel(21, false) == L"A min" && bpm::keyLabel(-1, true).empty());
+        // A rewritten file (same audio): current under its new stamp; a removed key tag: looked at again.
+        CHECK(k.restamp({"local:k"}, bpm::stampOf(5, 9)) && k.keyCurrent("local:k", bpm::stampOf(5, 9)) && !k.restamp({"local:k"}, bpm::stampOf(5, 9)));
+        CHECK(k.forgetKey({"local:t"}) && !k.keyCurrent("local:t", 0) && k.current("local:t", 0) && k.music("local:t", "", L"").bpm == 170);
+    }
     // A file on disk.
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    const std::filesystem::path file = std::filesystem::path(tmp) / (L"rules-test-bpm-" + std::to_wstring(GetCurrentProcessId()) + L".json");
+    const std::filesystem::path file = st::testenv::tempDir() / (L"rules-test-bpm-" + std::to_wstring(st::testenv::pid()) + L".json");
     CHECK(bpm::Store::save(s.toJson(), file));
     CHECK(bpm::Store::load(file).of("local:aa", "", L"") == 170);
     std::filesystem::remove(file);
@@ -561,6 +712,7 @@ int main(int argc, char** argv) {
     if (run("order")) testOrder();
     if (run("incremental")) testIncremental();
     if (run("bpm")) testBpmStore();
+    if (run("genre")) testGenre();
     if (run("timing")) {
         testTiming(5000);
         testTiming(50000);

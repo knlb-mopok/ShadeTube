@@ -3,16 +3,22 @@
 // as chips (a shelf, or every release as a grid with a sort order), fans also like, playlists featuring the artist and
 // an About block. Everything comes from source::artistPage (Spotify, MusicBrainz or any other catalog): a part whose
 // data the source doesn't give is left out, never shown empty.
+#include "app/ArtistEventsUi.h"
 #include "app/Blacklist.h"
 #include "app/BrowseModel.h"
 #include "app/BrowseWidgets.h"
 #include "app/CollapsingHeader.h"
+#include "app/HomeCustomize.h"
+#include "app/ContentFilter.h"
+#include "app/ContentFilterUi.h"
 #include "app/HomeWidgets.h"
+#include "app/NewReleases.h"
 #include "app/PageWidgets.h"
 #include "app/Pages.h"
 #include "app/Radio.h"
 #include "app/Social.h"
 #include "app/Source.h"
+#include "app/SystemOpen.h"
 #include "core/I18n.h"
 #include "core/Settings.h"
 #include "core/Utf.h"
@@ -21,7 +27,11 @@
 #include "ui/Popups.h"
 #include "ui/Window.h"
 
+#ifdef _WIN32
 #include <shellapi.h>
+#else
+#include "app/WinCompat_linux.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -79,7 +89,7 @@ std::optional<ArtistPage> demoArtist(const std::filesystem::path& dir) {
 }
 
 void openUrl(const std::string& url) {
-    ShellExecuteW(nullptr, L"open", toWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    sysopen::url(url);
 }
 
 void playArtist(std::vector<Track> top, const std::string& uri, const std::wstring& name, bool shuffle) {
@@ -183,7 +193,7 @@ public:
     Rect coverSlot() const override { return {}; }
     void drawAvatar(Canvas& c, const Rect& r) override {
         const auto* img = catalog::pickImage(artist_.images, 300);
-        ID2D1Bitmap1* bmp = img ? gfx::ImageCache::get().request(img->url, 128) : nullptr;
+        gfx::Bitmap* bmp = img ? gfx::ImageCache::get().request(img->url, 128) : nullptr;
         if (bmp) c.imageCircle(bmp, r);
         else drawArtwork(c, {}, r, 0, Placeholder::Artist, true);
     }
@@ -221,6 +231,8 @@ protected:
             if (!artist_.tags.empty()) label += L" · " + toUpperData(toWide(artist_.tags[0]));
         }
         if (blocked()) label.append(L" · ").append(toUpperTr(tr(L"Engelli")));   // kara liste: its songs never play by themselves
+        if (filters::markAi(catalog::ArtistRef{artist_.id, artist_.name}))      // İçerik filtreleri
+            label.append(L" · ").append(toUpperTr(tr(L"Yapay zekâ")));
         c.text(label, type::monoLabel, {x, r.y + 70, r.right() - x, 14}, accent().base);
         if (!meta_.empty()) c.text(meta_, {r.x, r.y + 100 + titleSize_, r.w, 16}, col.fgSecondary);
     }
@@ -273,7 +285,7 @@ private:
         const auto& images = banner_.empty() ? artist_.images : banner_;
         const int px = static_cast<int>(std::ceil(pic.w * c.scale()));
         const auto* img = catalog::pickImage(images, px);
-        if (ID2D1Bitmap1* bmp = img ? gfx::ImageCache::get().request(img->url, px) : nullptr) {
+        if (gfx::Bitmap* bmp = img ? gfx::ImageCache::get().request(img->url, px) : nullptr) {
             c.image(bmp, pic, 0, opacity);
             return;
         }
@@ -1035,10 +1047,20 @@ private:
               });
     }
 
-    // The featured cards: the pick, then the newest release (unless the pick is that release).
+    // The featured cards: an announced release (its countdown, app/ArtistEventsUi), the pick, then the newest release
+    // (unless the pick is that release).
     std::vector<Feature> features(const ArtistPage& d) {
         std::vector<Feature> out;
         const std::wstring artistName = toWide(d.artist.name);
+        if (auto soon = artistUpcomingCard(d)) {
+            Feature f;
+            f.label = std::move(soon->label);
+            f.title = std::move(soon->title);
+            f.subtitle = std::move(soon->subtitle);
+            f.images = std::move(soon->images);
+            f.open = std::move(soon->open);
+            out.push_back(std::move(f));
+        }
         if (!d.pick.item.id.empty()) {
             const CardItem& it = d.pick.item;
             Feature f;
@@ -1073,7 +1095,8 @@ private:
             }
             out.push_back(std::move(f));
         }
-        if (const auto latest = browse::newestRelease(d); latest && latest->id != d.pick.item.id) {
+        if (const auto latest = browse::newestRelease(d, events::isoDay(releases::localToday()));
+            latest && latest->id != d.pick.item.id) {
             Feature f;
             f.fresh = isFresh(latest->firstReleaseDate);
             std::wstring label = toUpperTr(tr(L"Son çıkan"));
@@ -1099,7 +1122,9 @@ private:
         hero_ = hero;
         const std::string ctxUri = "artist:" + id_;
         const std::wstring ctxName = toWide(d.artist.name);
-        const auto top = d.topTracks;
+        auto topTracks = d.topTracks;
+        if (!filters::isAiArtist({d.artist.id, d.artist.name})) filters::dropHidden(topTracks);   // İçerik filtreleri' "Gizle"
+        const auto top = std::move(topTracks);
         const Artist artist = d.artist;
         attachHeader(hero, nullptr);
         hero->isPlaying = [ctxUri] {
@@ -1139,6 +1164,7 @@ private:
                      toast(tr(L"Bağlantı kopyalandı"));
                  }}};
             if (top.empty()) items.erase(items.begin());
+            items.push_back(home::pinMenuItem(home::pinOf("artist", artist.id, artist.name, artist.images, tr(L"Sanatçı"))));
             // Kara liste (same wording as the track menu): its songs are skipped wherever the player picks by itself.
             const bool blocked = hero->blocked();
             items.push_back(ui::MenuItem::sep());
@@ -1147,6 +1173,8 @@ private:
                              [setBlocked, blocked, ref = life_.ref()] {
                                  if (!ref.expired()) setBlocked(!blocked);
                              }});
+            // İçerik filtreleri: "Yapay zekâ değil" / "Yapay zekâ olarak işaretle" (while the AI filter is on).
+            filters::addAiMenuItems(items, {{artist.id, artist.name}});
             ui::Menu::open(ctx().window, {br.x, br.bottom() + 6}, std::move(items));
         };
         hero->sync();
@@ -1158,13 +1186,19 @@ private:
             const std::wstring meta = browse::isMbid(d.artist.id) ? std::wstring(L"LISTENBRAINZ") : std::wstring();
             c->add<PopularBlock>(top, meta, ctxUri, ctxName, std::move(feats));
         }
+        // Concerts (app/ArtistEventsUi: Spotify's tour dates; hidden until there are some).
+        addArtistConcerts(c, d);
         // Discography.
         if (auto* disc = c->add<Discography>(d); disc->empty()) c->removeChild(disc);
         // Fans also like.
         if (!d.similar.empty()) {
             auto* row = home::addShelf(c, tr(L"Hayranları bunları da dinliyor"),
                                        browse::isMbid(d.artist.id) ? std::wstring(L"LISTENBRAINZ") : std::wstring());
-            for (const auto& a : d.similar) addArtistCard(row, a);
+            for (const auto& a : d.similar) {
+                if (filters::hideAi(catalog::ArtistRef{a.id, a.name})) continue;   // İçerik filtreleri' "Gizle"
+                auto* card = addArtistCard(row, a);
+                if (filters::markAi(catalog::ArtistRef{a.id, a.name})) card->setMark(&badge::aiLabel());
+            }
         }
         // Playlists featuring the artist.
         if (!d.playlists.empty()) {

@@ -8,8 +8,12 @@
 #include "app/LyricsPicker.h"
 #include "app/LyricsSync.h"
 #include "app/PlaylistTransfer.h"
+#include "app/QueueSwitcher.h"
 #include "app/Shell.h"
 #include "app/Shortcuts.h"
+#include "app/SmartReorder.h"
+#include "app/SongInfoUi.h"
+#include "app/Stations.h"
 #include "app/Together.h"
 #include "core/I18n.h"
 #include "core/Log.h"
@@ -18,7 +22,11 @@
 #include "ui/Popups.h"
 #include "ui/Window.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "app/WinCompat_linux.h"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -74,6 +82,17 @@ void run(const Step& s) {
             ST_LOG_WARN("overlaydemo", "\"{}\" is not a key", s.arg);
             return;
         }
+#ifndef _WIN32
+        // Linux: dispatched by the window as a real press would be (ui::Window::simulateKey).
+        for (int i = 0; i < times; ++i) {
+            ui::KeyEvent e;
+            e.vk = combo->vk;
+            e.ctrl = combo->ctrl;
+            e.alt = combo->alt;
+            e.shift = combo->shift;
+            w->simulateKey(e);
+        }
+#else
         const UINT scan = MapVirtualKeyW(combo->vk, MAPVK_VK_TO_VSC);
         const bool mods = combo->ctrl || combo->alt || combo->shift;
         for (int i = 0; i < times; ++i) {
@@ -97,6 +116,7 @@ void run(const Step& s) {
             SendMessageW(w->hwnd(), up, combo->vk, static_cast<LPARAM>(1 | (scan << 16) | 0xC0000000u) | ctx);
             SetKeyboardState(saved);
         }
+#endif
     } else if (s.action == "focus") {
         // "focus=queue": the keyboard focus (with its ring) on the visible queue panel, as if Tabbed to, so the keys that
         // follow ("key=Down*2", "key=Alt+Down"...) drive its row cursor.
@@ -131,6 +151,17 @@ void run(const Step& s) {
                                                     : links::Service::YouTube);
     } else if (s.action == "importmenu") {
         transfer::showImportMenu(pointArg(s.arg, {300, 200}));   // the "İçe aktar" menu at window DIPs
+    } else if (s.action == "addmenu") {
+        showAddToPlaylistMenu({sampleTrack()}, pointArg(s.arg, {600, 300}));   // "Çalma listesine ekle" (filterable)
+    } else if (s.action == "type") {
+        // Characters as typed (WM_CHAR, as TranslateMessage makes them): into the focused text field.
+#ifdef _WIN32
+        for (const wchar_t ch : toWide(s.arg)) PostMessageW(w->hwnd(), WM_CHAR, ch, 1);
+#else
+        w->simulateText(toWide(s.arg));
+#endif
+    } else if (s.action == "clearqueue") {
+        clearQueueWithUndo();                                    // "Sırayı temizle" with its "Geri al" toast
     } else if (s.action == "hover") {
         w->simulatePointer(pointArg(s.arg, {0, 0}));
     } else if (s.action == "dialog") {
@@ -148,10 +179,59 @@ void run(const Step& s) {
         openCommandPalette(toWide(s.arg));
     } else if (s.action == "credits") {
         showCredits(sampleTrack());          // the "Krediler" dialog (app/CreditsUi)
+    } else if (s.action == "songinfo") {   // "Şarkı hakkında" (app/SongInfoUi); "=Artist - Title" picks the song
+        catalog::Track t = sampleTrack();
+        if (const auto dash = s.arg.find(" - "); dash != std::string::npos) {
+            t.id = "overlay-demo:" + s.arg;
+            t.name = s.arg.substr(dash + 3);
+            t.artists = {{"", s.arg.substr(0, dash)}};
+        }
+        showSongInfo(t);
     } else if (s.action == "lyricspicker") {
         showLyricsPicker(sampleTrack());     // "Yanlış sözler mi?" (app/LyricsPicker)
     } else if (s.action == "lyricsync") {
         showLyricsSync(sampleTrack());       // "Söz senkronlayıcı" (app/LyricsSync); key=Ctrl+Enter steps on
+    } else if (s.action == "queuemenu") {
+        // Several queues: the picker's menu, under the visible queue panel's picker (or at window DIPs x,y).
+        std::function<QueuePanel*(ui::Widget*)> find = [&](ui::Widget* v) -> QueuePanel* {
+            if (!v || !v->visible()) return nullptr;
+            if (auto* q = dynamic_cast<QueuePanel*>(v)) return q;
+            for (const auto& c : v->children())
+                if (auto* hit = find(c.get())) return hit;
+            return nullptr;
+        };
+        if (auto* q = s.arg.empty() ? find(w->root()) : nullptr) q->openQueueMenu();
+        else queues::showMenu(pointArg(s.arg, {900, 120}));
+    } else if (s.action == "queuenew") {
+        queues::promptNew();                              // "Yeni sıra"
+    } else if (s.action == "queuemove") {
+        queues::promptMoveUpcoming();                     // "Kuyruğu yeni sıraya taşı"
+    } else if (s.action == "queuedelete") {
+        if (ctx().player) queues::confirmDelete(ctx().player->queues().active());   // "… sırası silinsin mi?"
+    } else if (s.action == "stationbuilder") {
+        // Radio builder: "Radyo oluştur" (empty), or the saved station with this id / the first one ("first").
+        const auto& list = stations::all();
+        if (s.arg == "first" && !list.empty()) stations::openBuilder(list.front().id);
+        else stations::openBuilder(s.arg == "first" ? std::string() : s.arg);
+    } else if (s.action == "stationstart") {
+        stations::start(s.arg);   // plays a saved station (LB Radio, the active catalog): the engine end to end
+    } else if (s.action == "smartreorder") {
+        if (smartreorder::queueAvailable()) {
+            smartreorder::openQueue();
+        } else {
+            smartreorder::Target t;
+            t.title = L"Demo";
+            for (int i = 1; i <= 24; ++i) {
+                catalog::Track x;
+                x.id = "overlay-demo-" + std::to_string(i);
+                x.name = "Demo " + std::to_string(i);
+                x.artists = {{"", "ShadeTube"}};
+                x.durationMs = 200000;
+                t.tracks.push_back(std::move(x));
+            }
+            t.apply = [](const std::vector<int>&, std::function<void(bool)> done) { done(true); };
+            smartreorder::open(std::move(t));
+        }
     } else if (s.action == "stats") {
         ST_LOG_INFO("overlaydemo", "acrylic captures {}, bytes held {}", ui::Acrylic::captureCount(), ui::Acrylic::liveBytes());
     } else {

@@ -7,7 +7,10 @@
 #include "app/InternetRadio.h"
 #include "app/PageWidgets.h"
 #include "app/Pages.h"
+#include "app/PrivateSession.h"
 #include "app/Shell.h"
+#include "app/Stations.h"
+#include "app/SystemOpen.h"
 #include "app/Updater.h"
 #include "core/I18n.h"
 #include "core/Log.h"
@@ -20,7 +23,11 @@
 #include "ui/TextBox.h"
 #include "ui/Window.h"
 
+#ifdef _WIN32
 #include <shellapi.h>
+#else
+#include "app/WinCompat_linux.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -44,7 +51,7 @@ namespace type = gfx::type;
 void drawStationArt(Canvas& c, const std::vector<catalog::Image>& images, const Rect& r, float radius, Priority prio) {
     const auto& col = colors();
     const Color surface = gfx::isLightTheme() ? col.bgSunken : col.bgOverlay;
-    ID2D1Bitmap1* bmp = nullptr;
+    gfx::Bitmap* bmp = nullptr;
     if (!images.empty() && !images.front().url.empty()) {
         const int px = static_cast<int>(std::ceil(std::max(r.w, r.h) * c.scale()));
         bmp = gfx::ImageCache::get().request(images.front().url, px, prio);
@@ -55,7 +62,7 @@ void drawStationArt(Canvas& c, const std::vector<catalog::Image>& images, const 
         return;
     }
     // Logos come in every shape: a square one fills the tile, anything else is letterboxed (never cropped).
-    const D2D1_SIZE_F size = bmp->GetSize();
+    const auto size = bmp->GetSize();
     const float aspect = size.height > 0 ? size.width / size.height : 1.f;
     if (aspect > 0.9f && aspect < 1.1f) {
         c.image(bmp, r, radius);
@@ -70,8 +77,7 @@ float drawLiveBadge(Canvas& c, gfx::Point leftCenter, bool playing) {
     const auto& acc = accent();
     const std::wstring label = toUpperTr(tr(L"Canlı"));
     auto layout = gfx::makeLayout(label, type::monoLabel, 200);
-    DWRITE_TEXT_METRICS m{};
-    layout->GetMetrics(&m);
+    const gfx::TextMetrics m = gfx::textMetrics(layout.Get());
     const float w = std::ceil(m.widthIncludingTrailingWhitespace) + 10 + 6 + 8 + 8;
     const Rect pill{leftCenter.x, leftCenter.y - 10, w, 20};
     c.fillPill(pill, acc.tint12);
@@ -119,7 +125,7 @@ std::vector<ui::MenuItem> stationMenuItems(const Station& s) {
     if (isHttpUrl(s.homepage)) {
         const std::wstring url = toWide(s.homepage);
         items.push_back({tr(L"Web sitesini aç"), "external-link", L"",
-                         [url] { ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }});
+                         [url] { sysopen::url(url); }});
     }
     if (const std::string stream = radio::streamUrl(s); !stream.empty()) {
         items.push_back({tr(L"Yayın adresini kopyala"), "link", L"", [stream] {
@@ -154,7 +160,9 @@ void onPlayerChanged() {
     live.startedId = t->id;
     const std::string uuid = radio::uuidOf(t->id);
     ST_LOG_INFO("iradio", "station playing: {}", t->name);
-    if (const Station* s = radio::store().find(uuid)) radio::store().recordPlayed(*s);
+    // A private session (app/PrivateSession) leaves no "recently played" behind.
+    if (const Station* s = radio::store().find(uuid); s && privsession::records(privsession::Recorder::RadioRecents))
+        radio::store().recordPlayed(*s);
     background(Priority::Low, [uuid] { radio::Client::shared().countClick(uuid); });
 }
 
@@ -424,7 +432,7 @@ public:
         const float h = std::max(pointer, keyboardFocused() ? 1.f : 0.f);
         const bool current = isCurrentStation(trackId_);
         // The cards' hover look (ui::card): rise, shadow, a brightening hairline (the accent one while it plays).
-        c.pushTransform(D2D1::Matrix3x2F::Translation(0, ui::card::lift(pointer, p)));
+        c.pushTransform(gfx::Matrix::Translation(0, ui::card::lift(pointer, p)));
         c.pushScale(ui::card::pressScale(p), {r.cx(), r.cy()});
         ui::card::paintBack(c, r, h);
         const Color fill = tileFill(tone_);
@@ -670,6 +678,7 @@ public:
     explicit RadioPage(const std::string& id) {
         parseRoute(id);
         radio::store().subscribe(subs_.ref(), [this] { onStoreChanged(); });
+        stations::subscribe(subs_.ref(), [this] { buildStations(); });   // the radio builder's saved stations
         build();
     }
     ~RadioPage() override {
@@ -744,6 +753,7 @@ private:
             buildGenreChips(c);
             body_ = c->add<ui::Column>(gfx::metrics::sectionGap);
             c->setSpacingBefore(body_, gfx::metrics::sectionGap);
+            stationsSec_ = body_->add<ui::Column>(16.f);
             favSec_ = body_->add<ui::Column>(16.f);
             recentSec_ = body_->add<ui::Column>(16.f);
             countrySec_ = body_->add<ui::Column>(16.f);
@@ -753,6 +763,7 @@ private:
             searchSec_ = body_->add<ui::Column>(16.f);
             offlineSec_->setVisible(false);   // an empty visible section would still take a section gap
             searchSec_->setVisible(false);
+            buildStations();
             buildStoreSections();
             loadHome();
             refreshFavorites();
@@ -815,6 +826,14 @@ private:
         };
         addTiles(favSec_, radio::store().favorites(), tr(L"Favorilerin"), "favorites", false);
         addTiles(recentSec_, radio::store().recent(), tr(L"Son dinlediklerin"), "recent", true);
+        scroll_->contentChanged();
+    }
+
+    // The radio builder's stations (app/Stations): their tiles, or the invitation to build one.
+    void buildStations() {
+        if (!stationsSec_) return;
+        stations::buildSection(stationsSec_);
+        stationsSec_->setVisible(!searching());
         scroll_->contentChanged();
     }
 
@@ -1008,6 +1027,7 @@ private:
         if (searchCts_) searchCts_->cancel();
         searchCts_.reset();
         const bool on = searching();
+        stationsSec_->setVisible(!on);
         favSec_->setVisible(on ? false : !radio::store().favorites().empty());
         recentSec_->setVisible(on ? false : !radio::store().recent().empty());
         for (auto* sec : {countrySec_, worldSec_, trendSec_}) sec->setVisible(!on && !allOffline());
@@ -1312,6 +1332,7 @@ private:
     View view_ = View::Home;
     std::string routeId_, arg_;
     ui::Column* body_ = nullptr;
+    ui::Column* stationsSec_ = nullptr;
     ui::Column *favSec_ = nullptr, *recentSec_ = nullptr, *countrySec_ = nullptr, *worldSec_ = nullptr, *trendSec_ = nullptr;
     ui::Column *offlineSec_ = nullptr, *searchSec_ = nullptr;
     RowList* rows_ = nullptr;

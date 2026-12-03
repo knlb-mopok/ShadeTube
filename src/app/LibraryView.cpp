@@ -3,6 +3,7 @@
 #include "app/Display.h"
 #include "app/Accounts.h"
 #include "app/DownloadSync.h"
+#include "app/PrivateSession.h"
 #include "core/Dispatcher.h"
 #include "core/I18n.h"
 #include "core/Log.h"
@@ -238,7 +239,7 @@ void LibraryView::paintCard(Canvas& c, int d, const Rect& r) {
     const Rect art{r.x, r.y, r.w, r.w};
     const float p = d == pressed_ && !pressPlay_ ? pressA_.value() : 0.f;
     // MediaCard's hover look (ui::card): the card rises over its shadow, the artwork's hairline brightens.
-    c.pushTransform(D2D1::Matrix3x2F::Translation(0, ui::card::lift(pointer, p)));
+    c.pushTransform(gfx::Matrix::Translation(0, ui::card::lift(pointer, p)));
     c.pushScale(ui::card::pressScale(p), {art.cx(), art.cy()});
     if (cl.circle) {
         ui::card::paintBack(c, art, pointer, true);
@@ -694,6 +695,7 @@ void initLibraryViews() {
     // A song of a library collection started: that collection was just played ("Son çalınanlar").
     ctx().trackChangedHooks.push_back([](const catalog::Track&) {
         const auto* p = ctx().player;
+        if (!privsession::records(privsession::Recorder::LibraryRecents)) return;   // a private session: not "played"
         if (p && recentsState().recents.record(p->context().uri, nowUnix())) recentsState().dirty = true;
     });
     ctx().housekeepingHooks.push_back([] { saveRecents(false); });

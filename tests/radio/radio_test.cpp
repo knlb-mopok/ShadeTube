@@ -16,7 +16,7 @@
 #include "core/I18n.h"
 #include "core/Utf.h"
 
-#include <windows.h>
+#include "../TestEnv.h"
 
 #include <algorithm>
 #include <chrono>
@@ -352,7 +352,27 @@ static void testStore() {
               alias.recent()[1].uuid == "r2");
     }
 
-    // A damaged file: kept as .bad, the app starts empty, the next save writes a good file.
+    // A damaged file (a power cut cut it short): set aside as .corrupt and the previous save (.old) loads.
+    const fs::path corrupt = fs::path(file).concat(L".corrupt"), old = fs::path(file).concat(L".old");
+    {
+        radio::Store two;
+        two.load(file);
+        two.setFavorite(a, true);
+        CHECK(two.save());   // .old: the file before
+        two.setFavorite(a, false);
+        CHECK(two.save());   // .old: with "a"
+    }
+    fs::resize_file(file, fs::file_size(file) / 2);
+    {
+        radio::Store restored;
+        restored.load(file);
+        CHECK(restored.isFavorite("a"));   // the previous save, not the cut-short newest one
+        CHECK(fs::exists(corrupt));
+    }
+    fs::remove(corrupt);
+    fs::remove(old);
+
+    // Damaged with no earlier copy: the app starts empty, the next save writes a good file next to the kept one.
     {
         std::ofstream f(file, std::ios::binary | std::ios::trunc);
         f << "{ \"favorites\": [ {\"uuid\": \"x\", ";
@@ -360,7 +380,7 @@ static void testStore() {
     radio::Store broken;
     broken.load(file);
     CHECK(broken.favorites().empty() && broken.recent().empty());
-    CHECK(fs::exists(fs::path(file).concat(L".bad")));
+    CHECK(fs::exists(corrupt));
     broken.setFavorite(a, true);
     CHECK(broken.save());
     radio::Store healed;
@@ -481,16 +501,19 @@ static void testLive() {
     }
 }
 
+#ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
-    SetConsoleOutputCP(CP_UTF8);
     const bool live = argc > 1 && std::wstring(argv[1]) == L"live";
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    g_dir = fs::path(exe).parent_path() / L"radio_test_tmp";   // inside the build folder, never the user's profile
+#else
+int main(int argc, char** argv) {
+    const bool live = argc > 1 && std::string(argv[1]) == "live";
+#endif
+    st::testenv::utf8Console();
+    g_dir = st::testenv::exePath().parent_path() / L"radio_test_tmp";   // inside the build folder, never the user's profile
     std::error_code ec;
     fs::remove_all(g_dir, ec);
     fs::create_directories(g_dir, ec);
-    SetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", g_dir.c_str());   // before anything asks paths::appData()
+    st::testenv::setEnv("SHADETUBE_DATA_DIR", g_dir);   // before anything asks paths::appData()
     i18n::init("tr");
 
     testParsing();

@@ -3,8 +3,18 @@
 #include "core/Log.h"
 #include "core/Utf.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <glib.h>
+#include <openssl/evp.h>
+
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -59,7 +69,7 @@ void putBE32(Bytes& b, uint32_t v) {
     putBE16(b, v >> 16);
     putBE16(b, v & 0xFFFF);
 }
-void putBE64(Bytes& b, uint64_t v) {
+[[maybe_unused]] void putBE64(Bytes& b, uint64_t v) {
     putBE32(b, static_cast<uint32_t>(v >> 32));
     putBE32(b, static_cast<uint32_t>(v));
 }
@@ -102,6 +112,16 @@ std::string utf16ToUtf8(const uint8_t* p, size_t n, bool bigEndian) {
     for (size_t i = 0; i + 1 < n; i += 2) {
         const wchar_t c = static_cast<wchar_t>(bigEndian ? (p[i] << 8 | p[i + 1]) : (p[i + 1] << 8 | p[i]));
         if (c == 0) break;
+        if constexpr (sizeof(wchar_t) == 4) {   // UTF-32 strings: a surrogate pair is one code point
+            if (c >= 0xD800 && c < 0xDC00 && i + 3 < n) {
+                const unsigned lo = bigEndian ? (p[i + 2] << 8 | p[i + 3]) : (p[i + 3] << 8 | p[i + 2]);
+                if (lo >= 0xDC00 && lo < 0xE000) {
+                    w.push_back(static_cast<wchar_t>(0x10000 + ((static_cast<unsigned>(c) - 0xD800) << 10) + (lo - 0xDC00)));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
         w.push_back(c);
     }
     return toUtf8(w);
@@ -111,10 +131,30 @@ std::string utf16ToUtf8(const uint8_t* p, size_t n, bool bigEndian) {
 std::string toLatin1(const std::string& utf8) {
     const std::wstring w = toWide(utf8);
     if (w.empty()) return {};
+#ifdef _WIN32
     const int n = WideCharToMultiByte(28591, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
     std::string out(static_cast<size_t>(std::max(n, 0)), '\0');
     if (n > 0) WideCharToMultiByte(28591, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
     return out;
+#else
+    // Latin-1 as it is; anything else transliterated (GLib: "ş" -> "s", "“" -> '"'), "?" when there is no fit.
+    std::string out;
+    for (const wchar_t c : w) {
+        if (static_cast<uint32_t>(c) < 0x100) {
+            out.push_back(static_cast<char>(static_cast<uint8_t>(c)));
+            continue;
+        }
+        if (c == 0x0131) {   // dotless i: no decomposition for GLib to strip
+            out.push_back('i');
+            continue;
+        }
+        const std::string one = toUtf8(std::wstring_view(&c, 1));
+        gchar* ascii = g_str_to_ascii(one.c_str(), "C");
+        out += ascii && *ascii ? ascii : "?";
+        g_free(ascii);
+    }
+    return out;
+#endif
 }
 
 int leadingInt(std::string_view s) {
@@ -182,6 +222,16 @@ std::string mimeOf(const Bytes& d) {
 }
 
 // ---- files ------------------------------------------------------------------------------------------------------
+// A path's name as a wide string and back (libstdc++ converts wide paths through the C locale: ASCII only).
+#ifdef _WIN32
+std::wstring wide(const fs::path& p) { return p.wstring(); }
+fs::path pathOf(const std::wstring& s) { return fs::path(s); }
+#else
+std::wstring wide(const fs::path& p) { return toWide(p.string()); }
+fs::path pathOf(const std::wstring& s) { return fs::path(toUtf8(s)); }
+#endif
+
+#ifdef _WIN32
 std::wstring winPath(const fs::path& p) {
     std::wstring s = p.wstring();
     if (s.size() < 240 || s.starts_with(L"\\\\?\\")) return s;
@@ -300,6 +350,120 @@ private:
     BCRYPT_ALG_HANDLE alg_ = nullptr;
     BCRYPT_HASH_HANDLE hash_ = nullptr;
 };
+#else
+// Linux: last write times in FILETIME ticks too (100 ns since 1601), what WriteResult::mtime promises.
+uint64_t fileTime(const timespec& ts) {
+    return (static_cast<uint64_t>(ts.tv_sec) + 11644473600ULL) * 10'000'000ULL + static_cast<uint64_t>(ts.tv_nsec) / 100;
+}
+
+Status statusForError(int err) {
+    switch (err) {
+    case ENOENT:
+    case ENOTDIR:
+    case ENAMETOOLONG: return Status::NotFound;
+    case EBUSY:
+    case ETXTBSY: return Status::InUse;
+    case EACCES:
+    case EPERM:
+    case EROFS: return Status::ReadOnly;
+    default: return Status::IoError;
+    }
+}
+
+// Random access reads of one file (POSIX has no share modes: other programs may have it open, and may keep the
+// original after the rename that replaces it).
+class Source {
+public:
+    explicit Source(const fs::path& path) {
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) {
+            error_ = errno;
+            return;
+        }
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+            error_ = S_ISDIR(st.st_mode) ? EISDIR : errno ? errno : EINVAL;
+            close();
+            return;
+        }
+        size_ = static_cast<uint64_t>(st.st_size);
+        mtime_ = fileTime(st.st_mtim);
+        mode_ = st.st_mode;
+        uid_ = st.st_uid;
+        gid_ = st.st_gid;
+    }
+    ~Source() { close(); }
+    Source(const Source&) = delete;
+    Source& operator=(const Source&) = delete;
+
+    bool ok() const { return fd_ >= 0; }
+    int error() const { return error_; }
+    uint64_t size() const { return size_; }
+    uint64_t mtime() const { return mtime_; }
+    mode_t mode() const { return mode_; }
+    uid_t uid() const { return uid_; }
+    gid_t gid() const { return gid_; }
+    void close() {
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+    }
+
+    bool read(uint64_t offset, void* dst, size_t n) {
+        if (!ok() || offset > size_ || n > size_ - offset) return false;
+        auto* out = static_cast<uint8_t*>(dst);
+        while (n > 0) {
+            const ssize_t got = ::pread(fd_, out, std::min<size_t>(n, 1u << 30), static_cast<off_t>(offset));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+            out += got;
+            offset += static_cast<uint64_t>(got);
+            n -= static_cast<size_t>(got);
+        }
+        return true;
+    }
+    Bytes read(uint64_t offset, size_t n) {
+        Bytes b(n);
+        if (n > 0 && !read(offset, b.data(), n)) fail(Status::Corrupt, "truncated file");
+        return b;
+    }
+
+private:
+    int fd_ = -1;
+    int error_ = 0;
+    uint64_t size_ = 0, mtime_ = 0;
+    mode_t mode_ = 0;
+    uid_t uid_ = 0;
+    gid_t gid_ = 0;
+};
+
+class Sha256 {
+public:
+    Sha256() : ctx_(EVP_MD_CTX_new()) {
+        if (!ctx_ || EVP_DigestInit_ex(ctx_, EVP_sha256(), nullptr) != 1) fail(Status::IoError, "SHA-256 unavailable");
+    }
+    ~Sha256() { EVP_MD_CTX_free(ctx_); }
+    Sha256(const Sha256&) = delete;
+    Sha256& operator=(const Sha256&) = delete;
+    void add(const uint8_t* p, size_t n) {
+        if (n > 0) EVP_DigestUpdate(ctx_, p, n);
+    }
+    std::string hex() {
+        uint8_t d[32]{};
+        unsigned int len = 0;
+        EVP_DigestFinal_ex(ctx_, d, &len);
+        static const char* digits = "0123456789abcdef";
+        std::string s;
+        for (uint8_t b : d) {
+            s += digits[b >> 4];
+            s += digits[b & 15];
+        }
+        return s;
+    }
+
+private:
+    EVP_MD_CTX* ctx_ = nullptr;
+};
+#endif
 
 using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;   // [from, to) in file order
 
@@ -366,10 +530,10 @@ constexpr const char* kGenres[] = {
 // ---- formats -------------------------------------------------------------------------------------------------------
 bool isFree(const char* type) { return std::memcmp(type, "free", 4) == 0 || std::memcmp(type, "skip", 4) == 0; }
 
-std::string extensionOf(const fs::path& file) { return lowerAscii(toUtf8(file.extension().wstring())); }
+std::string extensionOf(const fs::path& file) { return lowerAscii(toUtf8(wide(file.extension()))); }
 
 // What the edit touches (text fields), in the order new fields are appended.
-enum Field { kTitle, kArtist, kAlbumArtist, kAlbum, kTrack, kDisc, kYear, kGenre, kBpm, kFieldCount };
+enum Field { kTitle, kArtist, kAlbumArtist, kAlbum, kTrack, kDisc, kYear, kGenre, kBpm, kKey, kFieldCount };
 
 bool edits(const Edit& e, Field f) {
     switch (f) {
@@ -382,6 +546,7 @@ bool edits(const Edit& e, Field f) {
     case kYear: return e.year.has_value();
     case kGenre: return e.genre.has_value();
     case kBpm: return e.bpm.has_value();
+    case kKey: return e.key.has_value();
     default: return false;
     }
 }
@@ -736,6 +901,7 @@ Tags tagsOf(const Parsed& p) {
         } else if (f.id == "TRCK" && first(kTrack) && !v.empty()) std::tie(t.track, t.trackTotal) = numberPair(v[0]);
         else if (f.id == "TPOS" && first(kDisc) && !v.empty()) std::tie(t.disc, t.discTotal) = numberPair(v[0]);
         else if (f.id == "TBPM" && first(kBpm) && !v.empty()) t.bpm = bpmOf(v[0]);
+        else if (f.id == "TKEY" && first(kKey) && !v.empty()) t.key = trim(v[0]);
         else if (f.id == "TYER" && tyer.empty() && !v.empty()) tyer = v[0];
         else if (f.id == "TDRC" && tdrc.empty() && !v.empty()) tdrc = v[0];
     }
@@ -761,9 +927,18 @@ Bytes textBody(const std::string& utf8) {
         return b;
     }
     b = {1, 0xFF, 0xFE};   // UTF-16 with a BOM: valid in v2.3 and v2.4 (and what Windows reads)
+    const auto unit = [&](uint32_t u) {
+        b.push_back(static_cast<uint8_t>(u & 0xFF));
+        b.push_back(static_cast<uint8_t>(u >> 8 & 0xFF));
+    };
     for (wchar_t c : w) {
-        b.push_back(static_cast<uint8_t>(c & 0xFF));
-        b.push_back(static_cast<uint8_t>(c >> 8));
+        const uint32_t cp = static_cast<uint32_t>(c);
+        if (cp > 0xFFFF) {   // UTF-32 strings (Linux): a surrogate pair
+            unit(0xD800 + ((cp - 0x10000) >> 10));
+            unit(0xDC00 + ((cp - 0x10000) & 0x3FF));
+        } else {
+            unit(cp);
+        }
     }
     return b;
 }
@@ -814,6 +989,7 @@ std::vector<std::string> idsOf(Field f) {
     case kYear: return {"TYER", "TDRC"};
     case kGenre: return {"TCON"};
     case kBpm: return {"TBPM"};
+    case kKey: return {"TKEY"};
     default: return {};
     }
 }
@@ -888,6 +1064,7 @@ Plan plan(const Parsed& p, const Edit& e, const Tags& current) {
             return next.disc <= 0 ? "" : next.discTotal > 0 ? std::to_string(next.disc) + "/" + std::to_string(next.discTotal)
                                                              : std::to_string(next.disc);
         if (id == "TBPM") return next.bpm > 0 ? std::to_string(next.bpm) : "";
+        if (id == "TKEY") return next.key;
         if (id == "TYER") return next.year > 0 ? withYear("", next.year) : "";
         if (id == "TDRC") return next.year > 0 ? withYear(existing, next.year) : "";
         return {};
@@ -1077,6 +1254,7 @@ std::vector<std::string> keysOf(Field f) {
     case kYear: return {"DATE", "YEAR"};
     case kGenre: return {"GENRE"};
     case kBpm: return {"BPM", "TEMPO"};
+    case kKey: return {"INITIALKEY", "KEY"};
     default: return {};
     }
 }
@@ -1155,7 +1333,7 @@ Tags tagsOf(const Parsed& p) {
     if (const Block* b = vorbisBlock(p)) {
         if (const auto v = parseVorbis(b->data)) {
             std::vector<std::string> artists, genres;
-            std::string date, year, albumArtist, albumArtistAlt;
+            std::string date, year, albumArtist, albumArtistAlt, initialKey, keyAlt;
             int trackTotal = 0, discTotal = 0;
             for (const auto& c : v->comments) {
                 const std::string k = keyOf(c), val = valueOf(c);
@@ -1173,6 +1351,8 @@ Tags tagsOf(const Parsed& p) {
                 else if (k == "DATE" && date.empty()) date = val;
                 else if (k == "YEAR" && year.empty()) year = val;
                 else if ((k == "BPM" || k == "TEMPO") && t.bpm == 0) t.bpm = bpmOf(val);
+                else if (k == "INITIALKEY") initialKey = val;
+                else if (k == "KEY" && keyAlt.empty()) keyAlt = val;
             }
             t.artist = id3::joined(artists);
             t.genre = id3::joined(genres);
@@ -1182,6 +1362,7 @@ Tags tagsOf(const Parsed& p) {
             if (t.track == 0) t.trackTotal = 0;
             if (t.disc == 0) t.discTotal = 0;
             t.year = yearOf(date) ? yearOf(date) : yearOf(year);
+            t.key = !initialKey.empty() ? initialKey : keyAlt;
         }
     }
     if (const int i = coverBlock(p.blocks); i >= 0) t.cover = pictureOf(p.blocks[static_cast<size_t>(i)].data);
@@ -1302,6 +1483,9 @@ Vorbis editedVorbis(Vorbis v, const Edit& e, const Tags& next) {
         case kBpm:
             if (next.bpm > 0) add.push_back("BPM=" + std::to_string(next.bpm));
             break;
+        case kKey:
+            if (!next.key.empty()) add.push_back("INITIALKEY=" + next.key);
+            break;
         default: break;
         }
         v.comments.insert(v.comments.begin() + static_cast<std::ptrdiff_t>(std::min(at, v.comments.size())), add.begin(), add.end());
@@ -1318,7 +1502,7 @@ Plan plan(const Parsed& p, const Edit& e, const Tags& current) {
         picPlaced = true;
         if (e.cover == Edit::Cover::Set && !e.picture.data.empty()) out.push_back({kPicture, pictureBlock(e.picture), 0});
     };
-    const bool textEdit = e.title || e.artist || e.album || e.albumArtist || e.genre || e.track || e.disc || e.year || e.bpm;
+    const bool textEdit = e.title || e.artist || e.album || e.albumArtist || e.genre || e.track || e.disc || e.year || e.bpm || e.key;
     for (size_t i = 0; i < p.blocks.size(); ++i) {
         const Block& b = p.blocks[i];
         if (b.type == kPadding) continue;
@@ -1538,6 +1722,20 @@ std::string text(const Bytes& d) { return trim(std::string(d.begin(), d.end()));
 
 std::string keyOf(const Box& b) { return std::string(b.type, 4); }
 
+// The musical key lives in a freeform item ("----" with mean "com.apple.iTunes" and name "initialkey"); the code below
+// knows it by this pseudo key, every other freeform item by its plain "----".
+const std::string kKeyItem = "----:initialkey";
+std::string itemKey(const Bytes& moov, const Box& it) {
+    if (keyOf(it) != "----") return keyOf(it);
+    for (const auto& c : children(moov, it.content, it.end, false))
+        if (c.is("name") && c.end - c.content > 4) {
+            const std::string name = lowerAscii(std::string(moov.begin() + static_cast<std::ptrdiff_t>(c.content + 4),
+                                                            moov.begin() + static_cast<std::ptrdiff_t>(c.end)));
+            return name == "initialkey" ? kKeyItem : keyOf(it);
+        }
+    return keyOf(it);
+}
+
 const std::string kNam = "\xA9nam", kArt = "\xA9" "ART", kAlb = "\xA9" "alb", kAart = "aART", kGen = "\xA9gen",
                   kGnre = "gnre", kDay = "\xA9" "day", kTrkn = "trkn", kDisk = "disk", kCovr = "covr", kTmpo = "tmpo";
 
@@ -1552,6 +1750,7 @@ std::vector<std::string> keysOf(Field f) {
     case kYear: return {kDay};
     case kGenre: return {kGen, kGnre};
     case kBpm: return {kTmpo};
+    case kKey: return {kKeyItem};
     default: return {};
     }
 }
@@ -1568,7 +1767,7 @@ bool editedItem(const std::string& key, const Edit& e) {
 Tags tagsOf(const Parsed& p) {
     Tags t;
     for (const auto& item : p.items) {
-        const std::string key = keyOf(item);
+        const std::string key = itemKey(p.moov, item);
         const auto d = dataOf(p.moov, item);
         if (!d) continue;
         const auto& [type, v] = *d;
@@ -1588,6 +1787,8 @@ Tags tagsOf(const Parsed& p) {
         } else if (key == kTmpo && t.bpm == 0 && v.size() >= 2) {   // a 16-bit integer (type 21; some writers say 0)
             const int n = static_cast<int>(be16(v.data()));
             t.bpm = n >= 1 && n <= 999 ? n : 0;
+        } else if (key == kKeyItem && t.key.empty()) {
+            t.key = text(v);
         } else if (key == kCovr && !t.cover && !v.empty()) {
             Picture pic;
             pic.data = v;
@@ -1608,6 +1809,19 @@ Bytes item(const std::string& key, uint32_t type, const Bytes& payload) {
     return makeBox(key.c_str(), makeBox("data", data));
 }
 Bytes textItem(const std::string& key, const std::string& v) { return item(key, 1, Bytes(v.begin(), v.end())); }
+// A freeform text item: ----{mean, name, data}.
+Bytes freeformItem(const std::string& mean, const std::string& name, const std::string& v) {
+    Bytes m{0, 0, 0, 0}, n{0, 0, 0, 0}, data{0};
+    append(m, Bytes(mean.begin(), mean.end()));
+    append(n, Bytes(name.begin(), name.end()));
+    putBE24(data, 1);
+    putBE32(data, 0);
+    append(data, Bytes(v.begin(), v.end()));
+    Bytes content = makeBox("mean", m);
+    append(content, makeBox("name", n));
+    append(content, makeBox("data", data));
+    return makeBox("----", content);
+}
 
 // stco / co64 chunk offsets of every track (buffer positions of the entries), for patching and probing.
 struct Offset {
@@ -1699,7 +1913,7 @@ std::vector<Bytes> preserved(const Parsed& p, const Edit& e) {
         for (const auto& c : children(p.moov, p.udta->content, p.udta->end))
             if (!c.is("meta")) out.push_back(slice(p.moov, c));
     for (const auto& it : p.items)
-        if (!editedItem(keyOf(it), e)) out.push_back(slice(p.moov, it));
+        if (!editedItem(itemKey(p.moov, it), e)) out.push_back(slice(p.moov, it));
     return out;
 }
 
@@ -1755,6 +1969,7 @@ Plan plan(Source& s, const Parsed& p, const Edit& e, const Tags& current) {
             putBE16(v, static_cast<uint32_t>(std::min(next.bpm, 999)));
             return item(kTmpo, 21, v);
         }
+        if (key == kKeyItem) return next.key.empty() ? Bytes{} : freeformItem("com.apple.iTunes", "initialkey", next.key);
         if (key == kCovr) {
             if (e.cover != Edit::Cover::Set || e.picture.data.empty()) return {};
             const std::string mime = e.picture.mime.empty() ? mimeOf(e.picture.data) : e.picture.mime;
@@ -1765,7 +1980,7 @@ Plan plan(Source& s, const Parsed& p, const Edit& e, const Tags& current) {
     // Which new key a field's group places (the genre group writes one text item).
     const auto groupOf = [&](const std::string& key) -> std::string { return key == kGnre ? kGen : key; };
     for (const auto& it : p.items) {
-        const std::string key = keyOf(it);
+        const std::string key = itemKey(p.moov, it);
         if (!editedItem(key, e)) {
             append(items, slice(p.moov, it));
             continue;
@@ -1773,7 +1988,7 @@ Plan plan(Source& s, const Parsed& p, const Edit& e, const Tags& current) {
         if (!placed.insert(groupOf(key)).second) continue;
         append(items, newItems(groupOf(key)));
     }
-    for (const std::string& key : {kNam, kArt, kAart, kAlb, kTrkn, kDisk, kDay, kGen, kTmpo, kCovr}) {
+    for (const std::string& key : {kNam, kArt, kAart, kAlb, kTrkn, kDisk, kDay, kGen, kTmpo, kKeyItem, kCovr}) {
         if (!editedItem(key, e) || placed.contains(key)) continue;
         append(items, newItems(key));
     }
@@ -1986,6 +2201,7 @@ std::wstring randomTag() {
 
 // Writes the plan to `temp`; returns the SHA-256 of the original's payload ranges (hashed while they are copied).
 std::string writePlan(Source& src, const Plan& plan, const Ranges& payload, const fs::path& temp) {
+#ifdef _WIN32
     const HANDLE out = CreateFileW(winPath(temp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                    FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, nullptr);
     if (out == INVALID_HANDLE_VALUE) {
@@ -2009,6 +2225,32 @@ std::string writePlan(Source& src, const Plan& plan, const Ranges& payload, cons
             n -= wrote;
         }
     };
+#else
+    // Readable by its owner only until it is complete; it takes the original's permissions (and owner, where allowed)
+    // before the swap.
+    const int out = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (out < 0) {
+        const int err = errno;
+        fail(statusForError(err), "can't create the temporary file (error " + std::to_string(err) + ")");
+    }
+    struct Closer {
+        int fd;
+        ~Closer() { ::close(fd); }
+    } closer{out};
+    const auto put = [&](const uint8_t* p, size_t n) {
+        while (n > 0) {
+            const ssize_t wrote = ::write(out, p, std::min<size_t>(n, 1u << 30));
+            if (wrote < 0 && errno == EINTR) continue;
+            if (wrote <= 0) {
+                const int err = wrote < 0 ? errno : EIO;
+                fail(err == ENOSPC || err == EDQUOT ? Status::IoError : statusForError(err),
+                     "writing the temporary file failed (error " + std::to_string(err) + ")");
+            }
+            p += wrote;
+            n -= static_cast<size_t>(wrote);
+        }
+    };
+#endif
     Sha256 hash;
     uint64_t hashed = 0, expected = 0;
     for (const auto& [a, b] : payload) expected += b - a;
@@ -2046,7 +2288,13 @@ std::string writePlan(Source& src, const Plan& plan, const Ranges& payload, cons
         }
     }
     if (hashed != expected) fail(Status::Corrupt, "the audio payload isn't copied as a whole");
+#ifdef _WIN32
     if (!FlushFileBuffers(out)) fail(Status::IoError, "flushing the temporary file failed");
+#else
+    if (::fchown(out, src.uid(), src.gid()) != 0) {}   // another user's file in a shared folder: ours keeps our id
+    if (::fchmod(out, src.mode() & 07777) != 0) fail(Status::IoError, "can't set the temporary file's permissions");
+    if (::fsync(out) != 0) fail(Status::IoError, "flushing the temporary file failed");
+#endif
     return hash.hex();
 }
 
@@ -2087,7 +2335,7 @@ bool writableExtension(const fs::path& file) {
 }
 
 bool Edit::empty() const {
-    return !title && !artist && !album && !albumArtist && !genre && !track && !disc && !year && !bpm && cover == Cover::Keep;
+    return !title && !artist && !album && !albumArtist && !genre && !track && !disc && !year && !bpm && !key && cover == Cover::Keep;
 }
 
 std::string normalizeList(const std::string& s) {
@@ -2119,6 +2367,7 @@ Tags applied(Tags t, const Edit& e) {
     }
     if (e.year) t.year = std::max(0, *e.year);
     if (e.bpm) t.bpm = std::clamp(*e.bpm, 0, 999);
+    if (e.key) t.key = trim(*e.key);
     if (e.cover == Edit::Cover::Remove) t.cover.reset();
     else if (e.cover == Edit::Cover::Set) {
         Picture p = e.picture;
@@ -2162,18 +2411,34 @@ ReadResult read(const fs::path& file) {
     return r;
 }
 
-WriteResult write(const fs::path& file, const Edit& edit, const WriteOptions& options) {
+WriteResult write(const fs::path& path, const Edit& edit, const WriteOptions& options) {
+#ifdef _WIN32
+    const fs::path& file = path;
+#else
+    // A symbolic link: the file it points to is rewritten (the link stays a link). A dangling one is not found.
+    std::error_code linkEc;
+    const fs::path file = fs::is_symlink(path, linkEc) ? fs::canonical(path, linkEc) : path;
+#endif
     WriteResult result;
     fs::path temp, backup;
     const auto cleanup = [&] {
+#ifdef _WIN32
         if (!temp.empty()) DeleteFileW(winPath(temp).c_str());
+#else
+        if (!temp.empty()) ::unlink(temp.c_str());
+#endif
     };
     try {
         if (!writableExtension(file)) fail(Status::Unsupported, "not a format whose tags can be written");
         const Edit e = normalized(edit);
         std::unique_ptr<Source> src = std::make_unique<Source>(file);
         if (!src->ok()) fail(statusForError(src->error()), "can't open the file (error " + std::to_string(src->error()) + ")");
+#ifdef _WIN32
         if (src->attributes() & FILE_ATTRIBUTE_READONLY) fail(Status::ReadOnly, "the file is read-only");
+#else
+        if (::access(file.c_str(), W_OK) != 0 && (errno == EACCES || errno == EPERM || errno == EROFS))
+            fail(Status::ReadOnly, "the file is read-only");
+#endif
         const Format format = sniff(*src, file);
         if (format == Format::Unknown) fail(Status::Unsupported, "the content is not MP3 / FLAC / MP4");
         const Model model = parseModel(*src, format);
@@ -2190,16 +2455,23 @@ WriteResult write(const fs::path& file, const Edit& edit, const WriteOptions& op
         const Ranges payload = Ops::payload(model);
 
         const std::wstring tag = randomTag();
-        const std::wstring name = file.filename().wstring();
-        temp = file.parent_path() / (L"~" + name + L"." + tag + L".shadetube.tmp");
-        backup = file.parent_path() / (L"~" + name + L"." + tag + L".shadetube.bak");
+        const std::wstring name = wide(file.filename());
+#ifdef _WIN32
+        const std::wstring hidden = L"~";    // and the hidden attribute
+#else
+        const std::wstring hidden = L".~";   // a dot file
+#endif
+        temp = file.parent_path() / pathOf(hidden + name + L"." + tag + L".shadetube.tmp");
+        backup = file.parent_path() / pathOf(hidden + name + L"." + tag + L".shadetube.bak");
         const std::string hash = writePlan(*src, plan, payload, temp);
         if (options.tamper) options.tamper(temp);
         if (options.verify) verifyTemp(*src, model, format, temp, e, expected, keep, hash);
 
         // The original must be the one that was read (another tagger may have written it meanwhile).
         const uint64_t size0 = src->size(), mtime0 = src->mtime();
+#ifdef _WIN32
         const DWORD attrs0 = src->attributes();
+#endif
         src.reset();
         {
             Source again(file);
@@ -2207,6 +2479,7 @@ WriteResult write(const fs::path& file, const Edit& edit, const WriteOptions& op
             if (again.size() != size0 || again.mtime() != mtime0) fail(Status::Changed, "the file changed while it was being written");
         }
 
+#ifdef _WIN32
         // Swap. With a backup name ReplaceFileW never leaves the original missing: on ERROR_UNABLE_TO_MOVE_REPLACEMENT
         // both files keep their names, on ..._2 the original sits under the backup name (moved back below).
         DWORD err = 0;
@@ -2248,6 +2521,19 @@ WriteResult write(const fs::path& file, const Edit& edit, const WriteOptions& op
         const DWORD want = attrs0 & ~(FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_NORMAL);
         if (now != INVALID_FILE_ATTRIBUTES && (now & ~FILE_ATTRIBUTE_ARCHIVE) != (want & ~FILE_ATTRIBUTE_ARCHIVE))
             SetFileAttributesW(winPath(file).c_str(), want ? want : FILE_ATTRIBUTE_NORMAL);
+#else
+        // Swap: rename(2) replaces the original atomically (no backup name needed: the name always points at a whole
+        // file). Whoever has the original open (the player) keeps reading it until they close it.
+        if (::rename(temp.c_str(), file.c_str()) != 0) {
+            const int err = errno;
+            fail(err == EXDEV ? Status::IoError : statusForError(err), "replacing the file failed (error " + std::to_string(err) + ")");
+        }
+        temp.clear();   // it is the file now
+        if (const int dir = ::open(file.parent_path().empty() ? "." : file.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) {
+            ::fsync(dir);   // the rename itself survives a power cut
+            ::close(dir);
+        }
+#endif
         Source done(file);
         result.status = Status::Ok;
         result.size = static_cast<int64_t>(done.size());

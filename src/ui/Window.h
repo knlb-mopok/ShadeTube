@@ -1,5 +1,7 @@
 #pragma once
-// Top-level window hosting a widget tree, rendered with Direct2D.
+// Top-level window hosting a widget tree. Windows: a Win32 window rendered with Direct2D (Window_win.cpp). Linux: a GTK 4
+// window whose drawing area shows frames painted with cairo (Window_gtk.cpp); the same widgets, layout and painting
+// (Window.cpp), a self-drawn title bar there too.
 //
 // - Custom chrome: the client area covers the whole window (WM_NCCALCSIZE) while keeping the DWM shadow,
 //   rounded corners, resize borders, Aero Snap and Windows 11 snap layouts (HTMAXBUTTON).
@@ -11,6 +13,7 @@
 #include "ui/HoldGesture.h"
 #include "ui/Widget.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -51,6 +54,8 @@ public:
     virtual void prepareBackdrop(Canvas&, Window&) {}
     virtual bool exiting() const { return false; }
     virtual bool coversWindow() const { return false; }
+    // The tab stop that gets the focus when the overlay opens; `first` is the first one (the Window's choice).
+    virtual Widget* initialFocus(Widget* first) { return first; }
 };
 
 class Window {
@@ -58,7 +63,12 @@ public:
     explicit Window(const WindowOptions& options);
     virtual ~Window();
 
+#ifdef _WIN32
     HWND hwnd() const { return hwnd_; }
+#else
+    // The GtkWindow (GtkWindow*), for native dialogs' parent and the platform glue.
+    void* gtkWindow() const;
+#endif
     void show(int cmd = SW_SHOW);
     void close();
     // Re-applies the theme-dependent native frame after a live gfx::Theme::load(): DWMWA_USE_IMMERSIVE_DARK_MODE and
@@ -75,6 +85,15 @@ public:
     void setBackdrop(bool on);
     bool backdropActive() const { return backdropOn_; }
     bool backdropLive() const;   // the window can show Mica now (composition swap chain)
+    // Room (DIPs from the right edge) the system's own caption buttons take; 0 while the window draws its own. Only on
+    // Windows under Mica, when something inside the process keeps the DWM frame extended into the window (a theming
+    // mod hooking DwmExtendFrameIntoClientArea, issue #6): DWM's buttons then show through the translucent title bar,
+    // so they become the buttons (they work as on a standard frame) and the title bar leaves out its own.
+#ifdef _WIN32
+    float systemCaptionWidth() const { return systemCaption_; }
+#else
+    float systemCaptionWidth() const { return 0.f; }
+#endif
     enum class BackdropAvailability { Available, NeedsWindows11, TransparencyOff, HighContrast };
     static BackdropAvailability backdropAvailability();
 
@@ -95,6 +114,10 @@ public:
     // painting began: a steady cadence that doesn't depend on the refresh rate (25 ms = every second 60 Hz frame,
     // every fourth at 120 Hz, ~30 fps). For continuous low-rate motion: the seek wave, the playing bars.
     void invalidateAfterShown(double ms);
+    // The same for a repaint only `area` (window DIPs) needs: the player bar's flowing wave and time. Linux paints just
+    // that part of the frame when nothing else asks for one (its frames are drawn on the CPU); Windows presents whole
+    // frames (the flip-model swap chain), so it is invalidateAfterShown(ms) there.
+    void invalidateAfterShown(double ms, const Rect& area);
     // The display's refresh period in ms as DWM reported it for the last frame (0 = unknown).
     double refreshPeriod() const { return period_; }
     // Content changes below the overlays, for their acrylic backdrops (ui/Acrylic): the generation advances whenever
@@ -106,15 +129,36 @@ public:
     void scheduleLayout();
     // Hidden (tray / mini player) or minimized windows never need a frame and never schedule a wake-up, so a
     // window nobody can see costs 0% CPU. WM_PAINT / WM_SIZE on show/restore repaint it.
+    //
+    // The same goes for a shown window nobody can see (userCanSee() false): the session is locked
+    // (WM_WTSSESSION_CHANGE), the display is off (GUID_CONSOLE_DISPLAY_STATE), the window is cloaked (on another
+    // virtual desktop: EVENT_OBJECT_CLOAKED) or other windows cover it completely. Animations, the playing wave and a
+    // blinking caret then cost nothing; the notifications bring the frames back at once (unlock, display on, uncloak),
+    // and so do input, activation and a move of the window itself. DXGI never reports a covered windowed flip-model
+    // swap chain as occluded, so coverage is worked out from the z-order (coveredByOthers): a window that draws checks
+    // every kCoverCheckMs (and kCoverCheckMs / 4 after it lost the activation); a covered one looks again every
+    // kUncoverCheckMs whether part of it shows (no frame drawn then).
     bool needsFrame() const;           // dirty, animating or a scheduled repaint is due
     double nextWakeMs() const;         // absolute time of the next scheduled repaint (or +inf)
     bool isShown() const;              // visible and not minimized
+    bool userCanSee() const;           // shown, and not locked away, dark, cloaked or covered
+    static constexpr double kCoverCheckMs = 1000, kUncoverCheckMs = 250;
+    // The window's area left visible by the windows above it in the z-order (shown, not minimized or cloaked, opaque:
+    // layered windows only with constant full alpha) and within the monitors is empty.
+    bool coveredByOthers() const;
+    // A frame never ends the app: when one throws (device trouble the target could not recover from, a widget's paint),
+    // the target is rebuilt and the frame retried after 50 ms, backing off to 2 s while it keeps failing.
     void render();
+    int failedFrames() const { return failedFrames_; }   // consecutive failed frames (tests)
     // Renders the current UI into a PNG (dev screenshots / docs). Returns false on failure.
     bool renderToPng(const std::wstring& path);
 
     // DIP -> pixel scale of everything drawn and hit-tested: the monitor's DPI / 96 times zoom().
+#ifdef _WIN32
     float scale() const { return target_ ? target_->scale() : 1.f; }
+#else
+    float scale() const { return scale_; }
+#endif
     // The monitor's DPI / 96 alone (window sizes that are saved in DIPs must not depend on the zoom).
     float dpiScale() const;
     // User zoom (Ayarlar › Arayüz ölçeği), clamped to 0.5..3. The window keeps its pixel size and the content
@@ -140,7 +184,9 @@ public:
     bool isActive() const { return active_; }
     void minimize();
     void toggleMaximize();
+#ifdef _WIN32
     HANDLE frameWaitable() const { return target_ ? target_->frameLatencyWaitable() : nullptr; }
+#endif
 
     // Focus
     //
@@ -177,7 +223,34 @@ public:
     std::function<void(bool minimized)> onMinimizeChanged;
     std::function<void()> onDestroyed;
     std::function<void(MouseButton)> onNavButton;   // mouse back/forward buttons
+#ifdef _WIN32
     std::function<void(UINT, WPARAM, LPARAM)> onMessage;   // app-specific messages (tray, SMTC...)
+#else
+    // Files dropped from the file manager (absolute paths) at a window point (DIPs). Unset: drops are refused.
+    std::function<void(const std::vector<std::wstring>& paths, Point windowPos)> onFilesDropped;
+    // A drag of files over the window (DIPs; inside = still over it): for a drop highlight. `paths` is empty until the
+    // dragged files have arrived (and on leave). After a drop, onFilesDropped comes first.
+    std::function<void(const std::vector<std::wstring>& paths, Point windowPos, bool inside)> onFilesDragOver;
+    // A double click / right click on a drag region (Widget::isDragRegion) instead of maximizing / the window menu
+    // (the mini player: back to the main window / its own menu). Right click: at a window point (DIPs).
+    std::function<void()> onDragRegionDoubleClick;
+    std::function<void(Point windowPos)> onDragRegionMenu;
+    // The pointer entered (true) or left (false) the window.
+    std::function<void(bool inside)> onPointerInside;
+    // A new content size (DIPs at the current zoom): GTK resizes the window around it; the desktop keeps where it is.
+    // A non-resizable window gets exactly that size.
+    void resizeClient(float widthDip, float heightDip);
+    // Dev (SHADETUBE_OVERLAY_DEMO): a key press dispatched like a real one (its modifiers held meanwhile; one nobody
+    // takes types its control / printable character), and text typed into the focused field.
+    void simulateKey(const KeyEvent& e);
+    void simulateText(std::wstring_view text);
+    // Dev (SHADETUBE_SCROLL_DEMO, SHADETUBE_MEM_DEMO): a wheel turn at a window point (DIPs) for the widgets under it,
+    // as the wheel delivers it: `dy` / `dx` in notches (+ = away from the user / to the right; fractions: a touchpad).
+    void simulateWheel(Point windowPos, float dy, float dx = 0);
+    // Dev (SHADETUBE_MEM_DEMO's frame times): after each frame the window drew, the UI thread's CPU time of it in ms
+    // (from the frame clock's before-paint to its after-paint: the paint, the hand-over and GTK's render).
+    std::function<void(double cpuMs)> onFramePainted;
+#endif
 
     // Tooltip support (Window draws it in the overlay layer).
     void showTooltipFor(Widget* w);
@@ -210,31 +283,60 @@ public:
     // widget gets its outside release, onHoldEnd is not called.
     void cancelHold();
 
+#ifdef _WIN32
     static Window* fromHwnd(HWND hwnd);
     LRESULT handleMessageThunk(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+#endif
     // Window class of every Window ("ShadeTube.Window"; single-instance lookups find the app by it). setClassName only
     // before the first Window exists: a test instance gets a class of its own (main.cpp, SHADETUBE_INSTANCE_CLASS).
+    // Linux: the GtkWindow's name (CSS / tests).
     static void setClassName(std::wstring name);
     static const std::wstring& className();
+#ifdef _WIN32
     // `r` (screen pixels) moved and, if needed, shrunk into the work area of the monitor it is mostly on (the nearest one
     // when it is on none): the constructor's placement rule, also kept by the mini player after a drag / mode switch.
     static RECT fitToWorkArea(const RECT& r);
 
 protected:
     virtual LRESULT handleMessage(UINT msg, WPARAM wp, LPARAM lp);
+#else
+    // Linux: every window that exists (the frame pump renders those that need a frame).
+    static const std::vector<Window*>& all();
+    // Paints the frame into the window's own image (the drawing area shows it at its next draw). Called by GTK's
+    // draw; tests may call it directly.
+    void paintNow();
+#endif
 
 private:
+#ifdef _WIN32
     LRESULT hitTestNc(POINT screen);
-    Widget* hitTest(Point p);
-    void updateHover(Widget* hit);
+#endif
+    void paintFrame();
+    void frameNow();                 // a frame the user asked for (show, restore, resize, WM_PAINT): drawn even if covered
+    void setOccluded(bool on);
+    void setCloaked(bool on);
+    static void visibilityChanged();   // lock / display state: frames back for every window that can be seen
+#ifdef _WIN32
+    static void CALLBACK cloakEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD);
     void onMouseMessage(UINT msg, WPARAM wp, LPARAM lp);
     Point toDip(LPARAM lp) const;
-    MouseEvent makeEvent(Widget* target, Point windowPos, MouseButton b, WPARAM wp) const;
+    void setDwmBackdrop(bool on);
+    void applyFrameColors();   // DWM border + caption color (bg.base; no caption color under Mica)
+    void unextendFrame();      // the DWM frame back to the window's edges (a theming tool may have extended it)
+    void checkFrame();         // unextendFrame, then whose caption buttons the title bar shows (systemCaptionWidth)
+#endif
+    void placeImeWindows();          // the input method's composition / candidate windows at the focused caret
+    Widget* hitTest(Point p);
+    void updateHover(Widget* hit);
+    // `keys`: Windows' MK_CONTROL / MK_SHIFT bits (a mouse message's WPARAM); Alt is read from the keyboard state.
+    MouseEvent makeEvent(Widget* target, Point windowPos, MouseButton b, uintptr_t keys) const;
     void resized();
     double frameTime();
     void updateBackdrop();
-    void setDwmBackdrop(bool on);
-    void applyFrameColors();   // DWM border + caption color (bg.base; no caption color under Mica)
+    // Mouse capture and the press-and-hold timer (Win32: SetCapture / SetTimer; GTK: the implicit grab, a GLib timeout).
+    void releaseMouseCapture();
+    void startHoldTimer(double ms);
+    void stopHoldTimer();
     void runLayout();
     void paintTooltip(Canvas& c);
     void paintLayers(Canvas& c);
@@ -246,9 +348,18 @@ private:
     void restartRing();
     void applyPendingOverlayFocus();
 
+#ifdef _WIN32
     HWND hwnd_ = nullptr;
-    WindowOptions options_;
     std::unique_ptr<gfx::WindowTarget> target_;
+#else
+    struct Gtk;                        // the GTK widgets, the frame image, input state (Window_gtk.cpp)
+    std::unique_ptr<Gtk> gtk_;
+    float scale_ = 1.f;                // pixels per DIP (the surface scale times the zoom)
+    double areaWakeAt_ = 1e300;        // invalidateAfterShown(ms, area): when, and the union of the areas
+    Rect wakeArea_{};
+    friend struct WindowGtkAccess;
+#endif
+    WindowOptions options_;
     std::unique_ptr<Widget> root_;
     struct OverlayEntry {
         std::unique_ptr<Widget> widget;
@@ -280,11 +391,24 @@ private:
     bool dwmOffPending_ = false;    // DWM backdrop goes off once the next (opaque) frame is up
     bool fullscreen_ = false;       // setFullscreen(): what to go back to
     bool savedMaximized_ = false;
+#ifdef _WIN32
     LONG savedStyle_ = 0;
     RECT savedRect_{};
+    float systemCaption_ = 0;       // systemCaptionWidth()
+    RECT captionButtons_{};         // DWM's caption buttons in client pixels, while they are the window's
+#endif
     double wakeAt_ = 1e300;
     double lastFrameAt_ = 0;   // frame time of the last render (frameTime())
     double period_ = 0;        // the refresh period frameTime() saw
+    // Seen by nobody (userCanSee) and failed frames (render).
+    bool occluded_ = false, cloaked_ = false;
+    double coverCheckAt_ = 0;  // next coveredByOthers() (inactive and drawing, or covered)
+    int failedFrames_ = 0;
+    double retryAt_ = 0;       // a failed frame is tried again from then on
+#ifdef _WIN32
+    HPOWERNOTIFY displayNotify_ = nullptr;
+#endif
+    bool sessionNotify_ = false;
 
     Widget* hover_ = nullptr;
     Widget* capture_ = nullptr;

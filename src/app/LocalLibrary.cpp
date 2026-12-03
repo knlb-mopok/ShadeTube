@@ -1,14 +1,17 @@
 #include "app/LocalLibrary.h"
 
+#include "app/Genres.h"
 #include "audio/XiphTags.h"
 #include "core/Dispatcher.h"
 #include "core/Log.h"
+#include "core/SafeFile.h"
 #include "core/Paths.h"
 #include "core/Settings.h"
 #include "core/Utf.h"
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <shobjidl.h>
 #include <propsys.h>
@@ -17,6 +20,27 @@
 // PKEY_* definitions (selectany) for this file.
 #include <initguid.h>
 #include <propkey.h>
+#else
+// Linux: tags through audio/TagWriter's reader (MP3 / FLAC / MP4, the formats the tag editor writes) and the Ogg
+// reader; the duration of every file, and the tags of the other formats (WAV, WMA, ADTS AAC), from FFmpeg's demuxer.
+#include "audio/TagWriter.h"
+
+extern "C" {
+#include <libavformat/avformat.h>
+#include <libavutil/dict.h>
+}
+#include <glib.h>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <mntent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <functional>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -25,24 +49,51 @@
 #include <thread>
 #include <unordered_set>
 
+#ifdef _WIN32
 #pragma comment(lib, "propsys.lib")
+#endif
 
 namespace st::app {
 
 namespace fs = std::filesystem;
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#else
+namespace {
+// Milliseconds of the monotonic clock, as Windows' GetTickCount64 (the scan scheduling below counts in it).
+uint64_t GetTickCount64() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+} // namespace
+#endif
 using json = nlohmann::json;
 
 namespace local {
 
 namespace {
 
+// Names and extensions, compared without case on both systems.
 std::wstring lower(std::wstring_view s) {
     if (s.empty()) return {};
+#ifdef _WIN32
     std::wstring out(s);
     LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, s.data(), static_cast<int>(s.size()), out.data(),
                   static_cast<int>(out.size()), nullptr, nullptr, 0);
     return out;
+#else
+    return toLowerSimple(s);   // the same invariant (simple) mapping
+#endif
+}
+
+// A path as the file system tells paths apart: Windows ignores case (the lower-cased path), Linux doesn't (the path
+// itself: "Song.mp3" and "song.mp3" are two files there).
+std::wstring pathKey(std::wstring_view s) {
+#ifdef _WIN32
+    return lower(s);
+#else
+    return std::wstring(s);
+#endif
 }
 
 uint64_t fnv1a(const void* data, size_t n) {
@@ -69,6 +120,7 @@ std::string trim(std::string s) {
     return s.substr(i);
 }
 
+#ifdef _WIN32
 // COM for the calling thread (MTA); a thread that is already STA keeps it (and we don't uninitialize it).
 struct ComScope {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -130,6 +182,7 @@ uint64_t propUInt(IPropertyStore* ps, REFPROPERTYKEY key) {
     PropVariantClear(&pv);
     return v;
 }
+#endif
 
 const wchar_t* imageExt(const std::string& b) {
     auto starts = [&](std::string_view sig, size_t at = 0) { return b.size() >= at + sig.size() && b.compare(at, sig.size(), sig) == 0; };
@@ -208,6 +261,7 @@ std::string id3Picture(const std::wstring& path) {
     return best;
 }
 
+#ifdef _WIN32
 // Embedded picture as the property handlers expose it (ID3 APIC / MP4 covr / FLAC PICTURE / WM/Picture).
 std::string thumbnailBytes(IPropertyStore* ps) {
     PROPVARIANT pv;
@@ -228,6 +282,7 @@ std::string thumbnailBytes(IPropertyStore* ps) {
     PropVariantClear(&pv);
     return bytes;
 }
+#endif
 
 // Written once as <hash of the bytes>.<ext>: an album's tracks share one file. "" when `bytes` isn't an image.
 std::wstring saveCover(const std::string& bytes, const fs::path& coverDir) {
@@ -239,7 +294,11 @@ std::wstring saveCover(const std::string& bytes, const fs::path& coverDir) {
     fs::create_directories(coverDir, ec);
     // Another reader thread may write the same cover: private temp name, then rename.
     fs::path tmp = file;
+#ifdef _WIN32
     tmp += L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+#else
+    tmp += L"." + std::to_wstring(std::hash<std::thread::id>{}(std::this_thread::get_id())) + L".tmp";
+#endif
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return {};
@@ -317,6 +376,9 @@ int discFromFolder(const std::wstring& filePath) {
 
 // ---- paths ---------------------------------------------------------------------------------------------
 
+#ifdef _WIN32
+constexpr wchar_t kSep = L'\\';
+
 // Names the UTF-8 model (index, ids, file URLs, settings) can hold: no unpaired UTF-16 surrogates.
 bool validUtf16(std::wstring_view s) {
     return s.empty() || WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0,
@@ -354,11 +416,53 @@ bool unreachable(const std::wstring& dir, DWORD err) {
     }
     return true;
 }
+#else
+constexpr wchar_t kSep = L'/';
 
-// Both arguments already lower-cased.
+// Linux names are bytes: the walk keeps those that are valid UTF-8 (checked before they become wide strings), which
+// the UTF-8 model can hold. A wide path from elsewhere (a folder picker, the settings) always can.
+bool validUtf16(std::wstring_view) { return true; }
+bool validName(const char* name) { return g_utf8_validate(name, -1, nullptr) != FALSE; }
+
+// Last write time as FILETIME ticks (100 ns since 1601), what Entry::mtime holds on Windows: toTrack's "added" date
+// and the index read the same on both systems.
+uint64_t fileTimeOf(const struct stat& st) {
+    const int64_t secs = static_cast<int64_t>(st.st_mtim.tv_sec) + 11'644'473'600LL;
+    return secs < 0 ? 0 : static_cast<uint64_t>(secs) * 10'000'000ULL + static_cast<uint64_t>(st.st_mtim.tv_nsec) / 100;
+}
+
+bool isRegularFile(const std::wstring& path) {
+    struct stat st;
+    return ::stat(toUtf8(path).c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+// Listing `dir` failed with `err` (errno). true: it is only unreachable right now (a removable drive or network
+// share not mounted, access denied, an I/O error) and its indexed tracks must be kept; false: it is really gone.
+// A missing folder counts as unreachable when what is left of its path is a mount base (/media/<user>,
+// /run/media/<user>, /mnt, a gvfs folder): its volume is not mounted.
+bool unreachable(const std::wstring& dir, int err) {
+    if (err != ENOENT && err != ENOTDIR) return true;
+    std::string p = toUtf8(dir);
+    struct stat st;
+    while (!p.empty() && p != "/") {
+        const size_t slash = p.find_last_of('/');
+        p = slash == std::string::npos || slash == 0 ? std::string("/") : p.substr(0, slash);
+        if (::stat(p.c_str(), &st) == 0) break;
+    }
+    const auto parentOf = [](const std::string& s) {
+        const size_t slash = s.find_last_of('/');
+        return slash == std::string::npos || slash == 0 ? std::string("/") : s.substr(0, slash);
+    };
+    return p == "/media" || p == "/mnt" || p == "/run/media" || parentOf(p) == "/media" || parentOf(p) == "/run/media" ||
+           p.ends_with("/gvfs");
+}
+
+#endif
+
+// Both arguments already through pathKey().
 bool underLower(const std::wstring& path, const std::wstring& folder) {
     if (folder.empty() || path.size() < folder.size() || path.compare(0, folder.size(), folder) != 0) return false;
-    return path.size() == folder.size() || folder.back() == L'\\' || path[folder.size()] == L'\\';
+    return path.size() == folder.size() || folder.back() == kSep || path[folder.size()] == kSep;
 }
 
 // Folder images next to the files (cover.jpg, folder.jpg, ...), looked up once per directory and scan.
@@ -366,17 +470,25 @@ class FolderArt {
 public:
     std::wstring find(const std::wstring& filePath) {
         const std::wstring dir = fs::path(filePath).parent_path().wstring();
-        const std::wstring key = lower(dir);
+        const std::wstring key = pathKey(dir);
         if (auto it = cache_.find(key); it != cache_.end()) return it->second;
         std::wstring found;
         for (const wchar_t* name : {L"cover", L"folder", L"front", L"album"}) {
             for (const wchar_t* ext : {L".jpg", L".jpeg", L".png"}) {
+#ifdef _WIN32
                 const std::wstring p = openablePath(dir + L"\\" + name + ext);   // long: ImageCache opens it as is
                 const DWORD a = GetFileAttributesW(p.c_str());
                 if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
                     found = p;
                     break;
                 }
+#else
+                const std::wstring p = dir + L"/" + name + ext;
+                if (isRegularFile(p)) {
+                    found = p;
+                    break;
+                }
+#endif
             }
             if (!found.empty()) break;
         }
@@ -412,7 +524,8 @@ std::vector<std::string> splitValues(const std::vector<std::string>& raw) {
 }
 
 // Ogg Opus / Vorbis: no property handler in Windows, so the comments, duration and cover come from the built-in reader
-// (TITLE, ARTIST..., ALBUMARTIST / ALBUM ARTIST, ALBUM, DISCNUMBER, TRACKNUMBER, DATE / YEAR, METADATA_BLOCK_PICTURE).
+// (TITLE, ARTIST..., ALBUMARTIST / ALBUM ARTIST, ALBUM, DISCNUMBER, TRACKNUMBER, DATE / YEAR, GENRE,
+// METADATA_BLOCK_PICTURE).
 bool readOggTags(Entry& e, bool withPicture, std::string& picture) {
     const auto info = audio::xiph::readOggFile(fs::path(openablePath(e.path)), withPicture);
     if (!info) return false;
@@ -428,6 +541,7 @@ bool readOggTags(Entry& e, bool withPicture, std::string& picture) {
     e.year = std::min(9999, leadingNumber(toWide(date)));
     e.durationMs = static_cast<int>(std::min<int64_t>(info->durationMs, INT32_MAX));
     e.tagged = !e.title.empty();
+    e.genres = genres::splitAll(info->tagValues("GENRE"));
     picture = info->picture;
     return true;
 }
@@ -435,6 +549,61 @@ bool readOggTags(Entry& e, bool withPicture, std::string& picture) {
 int64_t unixNow() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
+
+#ifndef _WIN32
+// What FFmpeg's demuxer knows of a file from its headers: the duration, and the tags / attached picture of formats our
+// own reader doesn't parse (WAV LIST INFO, WMA, ADTS AAC ID3). find_stream_info (which reads frames) only runs when the
+// headers give no duration (an MP3 without a Xing header: estimated from the bit rate).
+struct Probe {
+    int durationMs = 0;
+    std::string title, artist, albumArtist, album, genre, disc, track, date;
+    std::string picture;
+};
+
+bool probeFile(const std::string& file, bool withPicture, Probe& out) {
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, file.c_str(), nullptr, nullptr) < 0) return false;
+    const auto streamMs = [&]() -> int64_t {
+        int64_t best = 0;
+        for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+            const AVStream* s = fmt->streams[i];
+            if (s->duration > 0 && s->duration != AV_NOPTS_VALUE)
+                best = std::max(best, av_rescale_q(s->duration, s->time_base, AVRational{1, 1000}));
+        }
+        return best;
+    };
+    int64_t ms = fmt->duration > 0 && fmt->duration != AV_NOPTS_VALUE ? fmt->duration / 1000 : streamMs();
+    if (ms <= 0 && avformat_find_stream_info(fmt, nullptr) >= 0)
+        ms = fmt->duration > 0 && fmt->duration != AV_NOPTS_VALUE ? fmt->duration / 1000 : streamMs();
+    out.durationMs = static_cast<int>(std::clamp<int64_t>(ms, 0, INT32_MAX));
+    const auto tag = [&](const char* key) -> std::string {
+        if (const AVDictionaryEntry* e = av_dict_get(fmt->metadata, key, nullptr, 0); e && e->value) return trim(e->value);
+        for (unsigned i = 0; i < fmt->nb_streams; ++i)   // some formats keep them on the audio stream
+            if (const AVDictionaryEntry* e = av_dict_get(fmt->streams[i]->metadata, key, nullptr, 0); e && e->value)
+                return trim(e->value);
+        return {};
+    };
+    out.title = tag("title");
+    out.artist = tag("artist");
+    out.albumArtist = tag("album_artist");
+    out.album = tag("album");
+    out.genre = tag("genre");
+    out.disc = tag("disc");
+    out.track = tag("track");
+    out.date = tag("date");
+    if (out.date.empty()) out.date = tag("year");
+    if (withPicture)
+        for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+            const AVStream* s = fmt->streams[i];
+            if ((s->disposition & AV_DISPOSITION_ATTACHED_PIC) && s->attached_pic.data && s->attached_pic.size > 0) {
+                out.picture.assign(reinterpret_cast<const char*>(s->attached_pic.data), static_cast<size_t>(s->attached_pic.size));
+                break;
+            }
+        }
+    avformat_close_input(&fmt);
+    return true;
+}
+#endif
 
 } // namespace
 
@@ -455,14 +624,18 @@ bool isAudioFile(const std::wstring& path) {
 }
 
 std::string trackIdFor(const std::wstring& path) {
-    const std::string key = toUtf8(lower(path));
+    const std::string key = toUtf8(pathKey(path));
     return "local:" + hex64(fnv1a(key.data(), key.size()));
 }
 
 std::string fileUrl(const std::wstring& path) {
     std::string p = toUtf8(path);
+#ifdef _WIN32
     std::replace(p.begin(), p.end(), '\\', '/');
     std::string out = "file:///";
+#else
+    std::string out = "file://";   // the path's own leading '/' follows: "file:///home/u/a%20b.jpg"
+#endif
     static const char* hexd = "0123456789ABCDEF";
     for (unsigned char c : p) {
         if (isalnum(c) || c == '/' || c == ':' || c == '-' || c == '_' || c == '.' || c == '~') {
@@ -477,6 +650,9 @@ std::string fileUrl(const std::wstring& path) {
 }
 
 std::wstring openablePath(const std::wstring& path) {
+#ifndef _WIN32
+    return path;   // no length limit to work around
+#endif
     constexpr size_t kPlainLimit = 240;   // under MAX_PATH with room for "\*" / a file name
     if (path.size() < kPlainLimit || path.starts_with(L"\\\\?\\")) return path;
     if (path.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + path.substr(2);
@@ -489,15 +665,36 @@ std::wstring normalizeFolder(const std::wstring& path) {
     fs::path p = fs::absolute(fs::path(path), ec);
     if (ec) return {};
     std::wstring s = p.lexically_normal().wstring();
+#ifdef _WIN32
     while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+#else
+    while (s.size() > 1 && s.back() == L'/') s.pop_back();   // "/" itself stays
+#endif
     return s;
 }
 
-bool isUnder(const std::wstring& path, const std::wstring& folder) { return underLower(lower(path), lower(folder)); }
+bool isUnder(const std::wstring& path, const std::wstring& folder) { return underLower(pathKey(path), pathKey(folder)); }
 
 bool walkedFrom(const std::wstring& parent, const std::wstring& child) {
     const std::wstring p = normalizeFolder(parent), c = normalizeFolder(child);
     if (p.empty() || c.empty() || !isUnder(c, p)) return false;
+#ifndef _WIN32
+    // Every level below `parent`, down to `child` itself, must be a folder the walk enters: a real folder (not a link
+    // to one), not hidden ("." prefixed), a valid UTF-8 name.
+    for (size_t pos = p.size(); pos < c.size();) {
+        if (c[pos] == L'/') ++pos;
+        const size_t next = c.find(L'/', pos);
+        const std::wstring level = c.substr(0, next);
+        const std::string bytes = toUtf8(level);
+        struct stat st;
+        if (::lstat(bytes.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+        const std::string name = toUtf8(level.substr(pos));
+        if (name.empty() || name.front() == '.' || !validName(name.c_str())) return false;
+        if (next == std::wstring::npos) break;
+        pos = next;
+    }
+    return true;
+#else
     // Every level below `parent`, down to `child` itself, must be a folder the walk enters.
     for (size_t pos = p.size(); pos < c.size();) {
         if (c[pos] == L'\\') ++pos;
@@ -512,21 +709,28 @@ bool walkedFrom(const std::wstring& parent, const std::wstring& child) {
         pos = next;
     }
     return true;
+#endif
 }
 
 void ScanCancel::request() {
     flag_.store(true);
+#ifdef _WIN32
     std::lock_guard lock(mutex_);
     for (void* t : threads_) CancelSynchronousIo(static_cast<HANDLE>(t));   // a stalled CreateFile / listing / read
+#endif
+    // Linux: the flag only (no way to interrupt a blocked read of a stalled network mount; it ends with the mount's
+    // own timeout).
 }
 
 ScanCancel::ThreadScope::ThreadScope(ScanCancel* cancel) : cancel_(cancel) {
+#ifdef _WIN32
     if (!cancel_) return;
     HANDLE h = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
     thread_ = h;
     std::lock_guard lock(cancel_->mutex_);
     cancel_->threads_.push_back(thread_);
+#endif
 }
 
 ScanCancel::ThreadScope::~ThreadScope() {
@@ -535,9 +739,85 @@ ScanCancel::ThreadScope::~ThreadScope() {
         std::lock_guard lock(cancel_->mutex_);
         std::erase(cancel_->threads_, thread_);
     }
+#ifdef _WIN32
     CloseHandle(static_cast<HANDLE>(thread_));
+#endif
 }
 
+#ifndef _WIN32
+bool readFile(Entry& e, const fs::path& coverDir, const ScanCancel* cancel) {
+    const auto stop = [cancel] { return cancel && cancel->requested(); };
+    // Access denied / vanished: skip.
+    const std::string file = toUtf8(e.path);
+    const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ::close(fd);
+    if (stop()) return false;
+
+    e.title.clear();
+    e.artists.clear();
+    e.albumArtist.clear();
+    e.album.clear();
+    e.discNumber = e.trackNumber = e.year = e.durationMs = 0;
+    e.tagged = false;
+    e.cover.clear();
+    e.embeddedCover = false;
+    e.genres.clear();
+    e.genresRead = true;
+
+    std::string picture;
+    const bool ogg = isOggFile(e.path) && readOggTags(e, !coverDir.empty(), picture);
+    if (!ogg) {
+        // MP3 / FLAC / MP4: the tag editor's own reader (what it writes is what the library shows).
+        bool tagged = false;
+        if (audio::tags::writableExtension(fs::path(e.path))) {
+            const auto r = audio::tags::read(fs::path(e.path));
+            if (r.ok) {
+                const auto& t = r.tags;
+                e.title = trim(t.title);
+                e.artists = splitValues({t.artist});
+                e.albumArtist = trim(t.albumArtist);
+                e.album = trim(t.album);
+                e.discNumber = std::clamp(t.disc, 0, 999);
+                e.trackNumber = std::clamp(t.track, 0, 9999);
+                e.year = std::clamp(t.year, 0, 9999);
+                e.genres = genres::splitAll({t.genre});   // ID3v1 codes become names
+                if (!coverDir.empty() && t.cover) picture.assign(t.cover->data.begin(), t.cover->data.end());
+                tagged = true;
+            }
+        }
+        if (stop()) return false;
+        // The duration (every format), the tags of the others (WAV, WMA, ADTS AAC).
+        Probe p;
+        if (probeFile(file, !tagged && !coverDir.empty(), p)) {
+            e.durationMs = p.durationMs;
+            if (!tagged) {
+                e.title = p.title;
+                e.artists = splitValues({p.artist});
+                e.albumArtist = p.albumArtist;
+                e.album = p.album;
+                e.discNumber = std::min(999, leadingNumber(toWide(p.disc)));    // "2/2"
+                e.trackNumber = std::min(9999, leadingNumber(toWide(p.track)));
+                e.year = std::min(9999, leadingNumber(toWide(p.date)));
+                e.genres = genres::splitAll({p.genre});
+                picture = std::move(p.picture);
+            }
+        }
+        e.tagged = !e.title.empty();
+    }
+    if (stop()) return false;
+    if (!coverDir.empty()) {
+        if (!imageExt(picture) && lower(fs::path(e.path).extension().wstring()) == L".mp3") picture = id3Picture(e.path);
+        if (stop()) return false;
+        e.cover = saveCover(picture, coverDir);
+        e.embeddedCover = !e.cover.empty();
+    }
+    if (e.discNumber == 0) e.discNumber = discFromFolder(e.path);
+    if (e.artists.empty() && !e.albumArtist.empty()) e.artists.push_back(e.albumArtist);
+    fromFileName(e);
+    return true;
+}
+#else
 bool readFile(Entry& e, const fs::path& coverDir, const ScanCancel* cancel) {
     const auto stop = [cancel] { return cancel && cancel->requested(); };
     // Locked / access denied / vanished: skip. Opened for reading only, sharing everything.
@@ -556,6 +836,8 @@ bool readFile(Entry& e, const fs::path& coverDir, const ScanCancel* cancel) {
     e.tagged = false;
     e.cover.clear();
     e.embeddedCover = false;
+    e.genres.clear();
+    e.genresRead = true;
 
     ComPtr<IPropertyStore> ps;
     std::string picture;
@@ -576,6 +858,7 @@ bool readFile(Entry& e, const fs::path& coverDir, const ScanCancel* cancel) {
         e.year = static_cast<int>(std::min<uint64_t>(propUInt(ps.Get(), PKEY_Media_Year), 9999));
         e.durationMs = static_cast<int>(std::min<uint64_t>(propUInt(ps.Get(), PKEY_Media_Duration) / 10'000, INT32_MAX));
         e.tagged = !e.title.empty();
+        e.genres = genres::splitAll(propStrings(ps.Get(), PKEY_Music_Genre));   // ID3v1 codes become names
         if (!coverDir.empty()) picture = thumbnailBytes(ps.Get());
     }
     if (stop()) return false;
@@ -590,6 +873,7 @@ bool readFile(Entry& e, const fs::path& coverDir, const ScanCancel* cancel) {
     fromFileName(e);
     return true;
 }
+#endif
 
 std::vector<Entry> scan(const ScanOptions& o, const std::vector<Entry>& previous, ScanStats* statsOut) {
     ScanStats stats;
@@ -610,12 +894,96 @@ std::vector<Entry> scan(const ScanOptions& o, const std::vector<Entry>& previous
     };
     std::vector<Found> found;
     std::vector<std::wstring> unlisted;      // folders that couldn't be listed (completely or partly)
-    std::unordered_set<std::wstring> seen;   // lower-cased paths (nested / duplicate folders)
+    std::unordered_set<std::wstring> seen;   // pathKey()s (nested / duplicate folders)
+#ifndef _WIN32
+    const FstabMounts fstab;
+#endif
     for (const auto& folder : o.folders) {
         if (stats.capped || canceled(o)) break;
         const std::wstring root = normalizeFolder(folder);
         if (root.empty()) continue;
         std::vector<std::wstring> dirs{root};
+#ifndef _WIN32
+        // Linux: readdir + fstatat. Links to folders are not followed (loops), links to files are read like files;
+        // "." names are hidden (folders and files, macOS "._" forks included); names that aren't UTF-8 are skipped.
+        while (!dirs.empty() && !stats.capped && !canceled(o)) {
+            const std::wstring dir = std::move(dirs.back());
+            dirs.pop_back();
+            const std::wstring prefix = dir.back() == L'/' ? dir : dir + L'/';
+            if (fstab.offline(dir)) {
+                unlisted.push_back(dir);
+                if (dir == root) stats.missingRoots.push_back(root);
+                ST_LOG_WARN("local", "{} is on a drive that isn't mounted: its indexed tracks are kept", toUtf8(dir));
+                continue;
+            }
+            DIR* d = ::opendir(toUtf8(dir).c_str());
+            if (!d) {
+                const int err = errno;
+                if (!canceled(o) && unreachable(dir, err)) {
+                    unlisted.push_back(dir);
+                    if (dir == root) stats.missingRoots.push_back(root);
+                    ST_LOG_WARN("local", "can't list {} (error {}): its indexed tracks are kept", toUtf8(dir), err);
+                }
+                continue;
+            }
+            const int dfd = ::dirfd(d);
+            bool stopped = false;   // left early on purpose (cap / cancel), not a listing error
+            int err = 0;
+            for (;;) {
+                if (canceled(o)) {
+                    stopped = true;
+                    break;
+                }
+                errno = 0;
+                const dirent* de = ::readdir(d);
+                if (!de) {
+                    err = errno;
+                    break;
+                }
+                const char* name = de->d_name;
+                if (name[0] == '.' || !validName(name)) continue;   // ".", "..", hidden, unstorable
+                bool isDir = de->d_type == DT_DIR;
+                struct stat st{};
+                bool statted = false;
+                if (de->d_type == DT_LNK || de->d_type == DT_UNKNOWN) {
+                    struct stat ls;
+                    if (::fstatat(dfd, name, &ls, AT_SYMLINK_NOFOLLOW) != 0) continue;   // vanished meanwhile
+                    if (S_ISLNK(ls.st_mode)) {
+                        if (::fstatat(dfd, name, &st, 0) != 0) continue;   // a dangling link
+                        if (S_ISDIR(st.st_mode)) {
+                            ST_LOG_DEBUG("local", "link not followed: {}{}", toUtf8(prefix), name);
+                            continue;
+                        }
+                    } else {
+                        st = ls;
+                    }
+                    statted = true;
+                    isDir = S_ISDIR(st.st_mode);
+                }
+                if (isDir) {
+                    dirs.push_back(prefix + toWide(name));
+                    continue;
+                }
+                std::wstring path = prefix + toWide(name);
+                if (!isAudioFile(path)) continue;
+                if (!statted && ::fstatat(dfd, name, &st, 0) != 0) continue;
+                if (!S_ISREG(st.st_mode)) continue;
+                const int64_t size = static_cast<int64_t>(st.st_size);
+                if (size <= 0 || size > kMaxFileBytes) continue;
+                if (!seen.insert(pathKey(path)).second) continue;
+                if (found.size() >= o.maxFiles) {
+                    stats.capped = stopped = true;
+                    break;
+                }
+                found.push_back({std::move(path), size, fileTimeOf(st), false});
+            }
+            ::closedir(d);
+            if (!stopped && err != 0 && !canceled(o)) {   // the listing broke off (I/O error): keep the rest
+                unlisted.push_back(dir);
+                ST_LOG_WARN("local", "listing {} stopped early (error {}): its indexed tracks are kept", toUtf8(dir), err);
+            }
+        }
+#else
         while (!dirs.empty() && !stats.capped && !canceled(o)) {
             const std::wstring dir = std::move(dirs.back());
             dirs.pop_back();
@@ -657,7 +1025,7 @@ std::vector<Entry> scan(const ScanOptions& o, const std::vector<Entry>& previous
                 }
                 const int64_t size = (static_cast<int64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
                 if (size <= 0 || size > kMaxFileBytes) continue;
-                if (!seen.insert(lower(path)).second) continue;
+                if (!seen.insert(pathKey(path)).second) continue;
                 if (found.size() >= o.maxFiles) {
                     stats.capped = stopped = true;
                     break;
@@ -672,6 +1040,7 @@ std::vector<Entry> scan(const ScanOptions& o, const std::vector<Entry>& previous
                 ST_LOG_WARN("local", "listing {} stopped early (error {}): its indexed tracks are kept", toUtf8(dir), err);
             }
         }
+#endif
     }
     if (stats.capped) ST_LOG_WARN("local", "more than {} audio files in the music folders: the rest is skipped", o.maxFiles);
     if (stats.onlineOnly > 0) ST_LOG_INFO("local", "{} online-only (cloud) files skipped", stats.onlineOnly);
@@ -681,9 +1050,9 @@ std::vector<Entry> scan(const ScanOptions& o, const std::vector<Entry>& previous
     if (!unlisted.empty()) {
         stats.incomplete = true;
         std::vector<std::wstring> lowered;
-        for (const auto& u : unlisted) lowered.push_back(lower(u));
+        for (const auto& u : unlisted) lowered.push_back(pathKey(u));
         for (const auto& e : previous) {
-            const std::wstring key = lower(e.path);
+            const std::wstring key = pathKey(e.path);
             if (seen.contains(key) ||
                 std::none_of(lowered.begin(), lowered.end(), [&](const std::wstring& u) { return underLower(key, u); }))
                 continue;
@@ -696,12 +1065,12 @@ std::vector<Entry> scan(const ScanOptions& o, const std::vector<Entry>& previous
     // 2. Unchanged files keep their index entry; the rest is read.
     std::unordered_map<std::wstring, const Entry*> prev;
     prev.reserve(previous.size());
-    for (const auto& e : previous) prev.emplace(lower(e.path), &e);
+    for (const auto& e : previous) prev.emplace(pathKey(e.path), &e);
     std::vector<Entry> entries(found.size());
     std::vector<size_t> todo;
     for (size_t i = 0; i < found.size(); ++i) {
         auto& e = entries[i];
-        const auto it = prev.find(lower(found[i].path));
+        const auto it = prev.find(pathKey(found[i].path));
         std::error_code ec;
         if (found[i].carried && it != prev.end()) {
             e = *it->second;
@@ -710,7 +1079,7 @@ std::vector<Entry> scan(const ScanOptions& o, const std::vector<Entry>& previous
                 e.embeddedCover = false;
             }
         } else if (it != prev.end() && it->second->size == found[i].size && it->second->mtime == found[i].mtime &&
-                   (!it->second->embeddedCover || fs::exists(it->second->cover, ec))) {
+                   it->second->genresRead && (!it->second->embeddedCover || fs::exists(it->second->cover, ec))) {
             e = *it->second;
             e.path = found[i].path;
             ++stats.reused;
@@ -722,7 +1091,7 @@ std::vector<Entry> scan(const ScanOptions& o, const std::vector<Entry>& previous
         }
     }
     stats.removed = static_cast<int>(std::count_if(previous.begin(), previous.end(), [&](const Entry& e) {
-        return !seen.contains(lower(e.path));
+        return !seen.contains(pathKey(e.path));
     }));
 
     // 3. Read tags (+ covers) of new / changed files on a few threads.
@@ -733,7 +1102,9 @@ std::vector<Entry> scan(const ScanOptions& o, const std::vector<Entry>& previous
         const int total = static_cast<int>(todo.size());
         if (o.progress) o.progress(0, total);
         auto reader = [&] {
+#ifdef _WIN32
             ComScope com;
+#endif
             const ScanCancel::ThreadScope scope(o.cancel.get());
             for (size_t k; (k = next.fetch_add(1)) < todo.size();) {
                 if (canceled(o)) break;
@@ -794,9 +1165,13 @@ void sortLibrary(std::vector<Entry>& entries) {
     }
     auto cmp = [](const std::wstring& a, const std::wstring& b) {
         if (a.empty() != b.empty()) return a.empty() ? 1 : -1;   // untagged last
+#ifdef _WIN32
         return CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE | SORT_DIGITSASNUMBERS, a.c_str(),
                                static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), nullptr, nullptr, 0) -
                CSTR_EQUAL;
+#else
+        return compareText(a, b, true);
+#endif
     };
     std::vector<size_t> order(entries.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -815,11 +1190,63 @@ void sortLibrary(std::vector<Entry>& entries) {
     entries = std::move(sorted);
 }
 
+#ifndef _WIN32
+bool fileInfo(const std::wstring& path, int64_t& size, uint64_t& mtime) {
+    struct stat st;
+    if (::stat(toUtf8(path).c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    size = static_cast<int64_t>(st.st_size);
+    mtime = fileTimeOf(st);
+    return true;
+}
+
+namespace {
+std::string withoutTrailingSlash(std::string s) {
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+}
+} // namespace
+
+FstabMounts::FstabMounts(const char* fstab, const char* mounts) {
+    std::unordered_set<std::string> mounted;
+    if (FILE* m = ::setmntent(mounts, "r")) {
+        while (const mntent* e = ::getmntent(m)) mounted.insert(withoutTrailingSlash(e->mnt_dir));
+        ::endmntent(m);
+    }
+    if (FILE* m = ::setmntent(fstab, "r")) {
+        while (const mntent* e = ::getmntent(m)) {
+            std::string dir = withoutTrailingSlash(e->mnt_dir);
+            if (dir.size() < 2 || dir[0] != '/') continue;   // "/" (always there), "none" / "swap"
+            const bool on = mounted.contains(dir);
+            points_.push_back({std::move(dir), on});
+        }
+        ::endmntent(m);
+    }
+    std::stable_sort(points_.begin(), points_.end(), [](const Point& a, const Point& b) { return a.dir.size() > b.dir.size(); });
+}
+
+bool FstabMounts::offline(const std::wstring& dir) const {
+    if (points_.empty()) return false;
+    const std::string p = toUtf8(dir);
+    for (const auto& m : points_)
+        if (p.starts_with(m.dir) && (p.size() == m.dir.size() || p[m.dir.size()] == '/')) return !m.mounted;
+    return false;
+}
+
+bool isDirectory(const std::wstring& path) {
+    struct stat st;
+    return ::stat(toUtf8(path).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+#endif
+
 bool refreshEntry(Entry& e, const fs::path& coverDir) {
+#ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA fa{};
     if (!GetFileAttributesExW(openablePath(e.path).c_str(), GetFileExInfoStandard, &fa)) return false;
     e.size = (static_cast<int64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
     e.mtime = (static_cast<uint64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32) | fa.ftLastWriteTime.dwLowDateTime;
+#else
+    if (!fileInfo(e.path, e.size, e.mtime)) return false;
+#endif
     if (!readFile(e, coverDir)) return false;
     if (!e.embeddedCover) e.cover = FolderArt().find(e.path);
     return true;
@@ -830,29 +1257,42 @@ bool refreshEntry(Entry& e, const fs::path& coverDir) {
 namespace {
 
 int naturalCompare(std::wstring_view a, std::wstring_view b) {
+#ifdef _WIN32
     return CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE | SORT_DIGITSASNUMBERS, a.data(),
                            static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), nullptr, nullptr, 0) -
            CSTR_EQUAL;
+#else
+    return compareText(a, b, true);
+#endif
 }
 
-// "C:\Music\Rock" -> "C:\Music"; "C:\Music" -> "C:\" (a drive root keeps its separator).
+// "C:\Music\Rock" -> "C:\Music"; "C:\Music" -> "C:\" (a drive root keeps its separator). Linux: "/home/u" -> "/home",
+// "/home" -> "/".
 std::wstring parentDir(const std::wstring& dir) {
-    const size_t slash = dir.find_last_of(L'\\');
+    const size_t slash = dir.find_last_of(kSep);
     if (slash == std::wstring::npos) return {};
+#ifdef _WIN32
     if (slash == 2 && dir[1] == L':') return dir.substr(0, 3);
+#else
+    if (slash == 0) return dir.size() > 1 ? std::wstring(L"/") : std::wstring();
+#endif
     return dir.substr(0, slash);
 }
 
 std::wstring_view fileNameOf(const std::wstring& path) {
-    const size_t slash = path.find_last_of(L'\\');
+    const size_t slash = path.find_last_of(kSep);
     return slash == std::wstring::npos ? std::wstring_view(path) : std::wstring_view(path).substr(slash + 1);
 }
 
 } // namespace
 
 int FolderTree::find(const std::wstring& path) const {
-    std::wstring key = lower(path);
+    std::wstring key = pathKey(path);
+#ifdef _WIN32
     while (key.size() > 3 && key.back() == L'\\') key.pop_back();
+#else
+    while (key.size() > 1 && key.back() == L'/') key.pop_back();
+#endif
     const auto it = index.find(key);
     return it == index.end() ? -1 : it->second;
 }
@@ -878,7 +1318,7 @@ FolderTree buildFolderTree(const std::vector<Entry>& entries, const std::vector<
     };
     std::vector<Root> roots;
     for (const auto& r : rootsIn)
-        if (std::wstring n = normalizeFolder(r); !n.empty()) roots.push_back({n, lower(n)});
+        if (std::wstring n = normalizeFolder(r); !n.empty()) roots.push_back({n, pathKey(n)});
     std::vector<size_t> deepest(roots.size());   // nested roots: the innermost one takes its files
     for (size_t i = 0; i < deepest.size(); ++i) deepest[i] = i;
     std::sort(deepest.begin(), deepest.end(), [&](size_t a, size_t b) { return roots[a].low.size() > roots[b].low.size(); });
@@ -896,7 +1336,7 @@ FolderTree buildFolderTree(const std::vector<Entry>& entries, const std::vector<
         } else {
             const std::wstring up = parentDir(dir);
             if (up.empty() || up.size() >= dir.size()) return -1;
-            n.parent = ensure(up, lower(up), root);
+            n.parent = ensure(up, pathKey(up), root);
             if (n.parent < 0) return -1;
             n.name = std::wstring(fileNameOf(dir));
         }
@@ -912,7 +1352,7 @@ FolderTree buildFolderTree(const std::vector<Entry>& entries, const std::vector<
     for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
         const std::wstring dir = parentDir(entries[static_cast<size_t>(i)].path);
         if (dir.empty()) continue;
-        std::wstring low = lower(dir);
+        std::wstring low = pathKey(dir);
         if (low != lastLow) {
             lastLow = low;
             lastNode = -1;
@@ -976,8 +1416,9 @@ catalog::Track toTrack(const Entry& e) {
 
 // ---- index ------------------------------------------------------------------------------------------
 // {"version":2,"scannedAt":<unix>,"folders":[...],"capped":false,"files":[[path,size,mtime,title,[artists],albumArtist,
-//  album,disc,track,year,durMs,tagged,cover,embeddedCover], ...]} (arrays keep a large library's index small to parse).
-// Version 1 (no disc column) is not read: every file is read once again and gets its disc number.
+//  album,disc,track,year,durMs,tagged,cover,embeddedCover,[genres]], ...]} (arrays keep a large library's index small to
+// parse). Version 1 (no disc column) is not read: every file is read once again and gets its disc number. A row without
+// the genres column (written before genres were read) loads with genresRead = false: the next scan reads that file again.
 
 std::vector<Entry> loadIndex(const fs::path& file, IndexMeta* meta) {
     std::vector<Entry> out;
@@ -1014,6 +1455,10 @@ std::vector<Entry> loadIndex(const fs::path& file, IndexMeta* meta) {
             e.tagged = a[11].get<bool>();
             e.cover = toWide(a[12].get<std::string>());
             e.embeddedCover = a[13].get<bool>();
+            e.genresRead = a.size() > 14 && a[14].is_array();
+            if (e.genresRead)
+                for (const auto& g : a[14])
+                    if (g.is_string()) e.genres.push_back(g.get<std::string>());
             if (!e.path.empty()) out.push_back(std::move(e));
         } catch (const json::exception&) {
             // a malformed row: dropped (re-read by the next scan)
@@ -1026,7 +1471,8 @@ bool saveIndex(const fs::path& file, const std::vector<Entry>& entries, const In
     json files = json::array();
     for (const auto& e : entries)
         files.push_back(json::array({toUtf8(e.path), e.size, e.mtime, e.title, e.artists, e.albumArtist, e.album, e.discNumber,
-                                     e.trackNumber, e.year, e.durationMs, e.tagged, toUtf8(e.cover), e.embeddedCover}));
+                                     e.trackNumber, e.year, e.durationMs, e.tagged, toUtf8(e.cover), e.embeddedCover,
+                                     e.genres}));
     json folders = json::array();
     for (const auto& fo : meta.folders) folders.push_back(toUtf8(fo));
     const json j = {{"version", 2},
@@ -1034,28 +1480,19 @@ bool saveIndex(const fs::path& file, const std::vector<Entry>& entries, const In
                     {"folders", std::move(folders)},
                     {"capped", meta.capped},
                     {"files", std::move(files)}};
-    fs::path tmp = file;
-    tmp += L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";   // a scan and a tag edit may save at once
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        f << j.dump(-1, ' ', false, json::error_handler_t::replace);
-        if (!f) return false;
-    }
-    std::error_code ec;
-    fs::rename(tmp, file, ec);
-    if (ec) fs::remove(tmp, ec);
-    return !ec;
+    // core/SafeFile: flushed + renamed, one save of the file at a time (a scan and a tag edit may save at once). No
+    // .old copy: a lost index is read again from the folders.
+    return safefile::write(file, j.dump(-1, ' ', false, json::error_handler_t::replace), {.keepOld = false});
 }
 
 int pruneCovers(const fs::path& coverDir, const std::vector<Entry>& entries) {
     std::unordered_set<std::wstring> used;
     for (const auto& e : entries)
-        if (e.embeddedCover) used.insert(lower(e.cover));
+        if (e.embeddedCover) used.insert(pathKey(e.cover));
     int removed = 0;
     std::error_code ec;
     for (const auto& de : fs::directory_iterator(coverDir, ec)) {
-        if (!de.is_regular_file(ec) || used.contains(lower(de.path().wstring()))) continue;
+        if (!de.is_regular_file(ec) || used.contains(pathKey(de.path().wstring()))) continue;
         if (fs::remove(de.path(), ec)) ++removed;
     }
     return removed;
@@ -1132,9 +1569,9 @@ void LocalLibrary::apply(std::shared_ptr<Snapshot> s) {
     // Only what the folders listed NOW cover: an index or a scan from before a folder was removed must not bring its
     // tracks back.
     std::vector<std::wstring> roots;
-    for (const auto& f : listedFolders()) roots.push_back(local::lower(f));
+    for (const auto& f : listedFolders()) roots.push_back(local::pathKey(f));
     const auto listed = [&](const local::Entry& e) {
-        const std::wstring p = local::lower(e.path);
+        const std::wstring p = local::pathKey(e.path);
         return std::any_of(roots.begin(), roots.end(), [&](const std::wstring& r) { return local::underLower(p, r); });
     };
     if (!std::all_of(s->entries->begin(), s->entries->end(), listed)) {
@@ -1313,11 +1750,11 @@ std::shared_ptr<const local::FolderTree> LocalLibrary::folderTree() {
 void LocalLibrary::updateEntries(std::vector<local::Entry> fresh) {
     if (fresh.empty()) return;
     std::unordered_map<std::wstring, const local::Entry*> byPath;
-    for (const auto& e : fresh) byPath.emplace(local::lower(e.path), &e);
+    for (const auto& e : fresh) byPath.emplace(local::pathKey(e.path), &e);
     std::vector<local::Entry> next = *entries_;
     size_t changed = 0;
     for (auto& e : next) {
-        const auto it = byPath.find(local::lower(e.path));
+        const auto it = byPath.find(local::pathKey(e.path));
         if (it == byPath.end()) continue;
         const std::wstring path = e.path;   // the library's spelling (ids and the index use it)
         e = *it->second;
@@ -1354,9 +1791,9 @@ void LocalLibrary::saveIndexSoon() {
 }
 
 int LocalLibrary::countUnder(const std::wstring& folder) const {
-    const std::wstring f = local::lower(folder);
+    const std::wstring f = local::pathKey(folder);
     return static_cast<int>(std::count_if(entries_->begin(), entries_->end(),
-                                          [&](const local::Entry& e) { return local::underLower(local::lower(e.path), f); }));
+                                          [&](const local::Entry& e) { return local::underLower(local::pathKey(e.path), f); }));
 }
 
 bool LocalLibrary::scannedFolder(const std::wstring& folder) const {
@@ -1399,13 +1836,13 @@ void LocalLibrary::removeFolder(const std::wstring& path) {
     std::vector<std::wstring> inner;
     for (const auto& f : listedFolders()) {
         if (local::walkedFrom(f, n)) coveredByOther = true;
-        else if (local::isUnder(f, n)) inner.push_back(local::lower(f));
+        else if (local::isUnder(f, n)) inner.push_back(local::pathKey(f));
     }
     if (!coveredByOther) {
-        const std::wstring removed = local::lower(n);
+        const std::wstring removed = local::pathKey(n);
         std::vector<local::Entry> keep;
         for (const auto& e : *entries_) {
-            const std::wstring p = local::lower(e.path);
+            const std::wstring p = local::pathKey(e.path);
             if (!local::underLower(p, removed) ||
                 std::any_of(inner.begin(), inner.end(), [&](const std::wstring& i) { return local::underLower(p, i); }))
                 keep.push_back(e);

@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace st::ui {
 
@@ -83,6 +84,7 @@ public:
     // Secondary / Ghost: a destructive action ("Sil", "Çıkış yap" in a confirmation): label, icon and (Secondary)
     // outline in status.error, like a destructive menu item.
     void setDestructive(bool on);
+    bool destructive() const { return destructive_; }
     // Secondary: a dropdown (a picker that opens a menu): the label on the left and a chevron at the right end, like
     // the title bar's account chip. The icon given to the constructor is not drawn then.
     void setDropdown(bool on);
@@ -274,12 +276,16 @@ public:
     FocusShape focusShape() const override { return FocusShape::Circle; }
     // Fraction under the cursor while hovering (for time preview tooltips); -1 if not hovering.
     float hoverFraction() const { return hovered() ? hoverFrac_ : -1.f; }
+    // Marks along the bar (fractions 0..1: a podcast episode's chapters), drawn as short hairline ticks.
+    void setMarks(std::vector<float> marks);
 
 private:
     float fractionAt(float x) const;
     void paintWave(Canvas& c);
     Look look_;
+    void paintMarks(Canvas& c, float cy, float height, Color color);
     float value_ = 0, buffered_ = 0, dragValue_ = 0, hoverFrac_ = 0;
+    std::vector<float> marks_;
     bool dragging_ = false;
     bool live_ = false;
     Anim hover_;

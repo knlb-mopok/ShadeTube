@@ -1,17 +1,26 @@
 // Self-update from GitHub releases: version compare, release JSON, ranged download, a minimal ZIP reader (stored +
 // deflate, CRC-32), exe verification and the rename swap. See Updater.h.
+// Linux: the release check and the version only (a package manager, Flathub or a new AppImage updates the app);
+// verifyExe / swapExe / downloadAndInstall throw and cleanupAfterUpdate has nothing to do.
 #include "app/Updater.h"
 
 #include "core/Http.h"
 #include "core/I18n.h"
+#include "core/Inflate.h"
 #include "core/Log.h"
 #include "core/Paths.h"
 #include "core/Utf.h"
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <glib.h>
+#include <cstdlib>
+#include <cwctype>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -22,8 +31,15 @@
 #include <mutex>
 #include <utility>
 
+#ifdef _WIN32
 #pragma comment(lib, "version.lib")   // GetFileVersionInfoW / VerQueryValueW
 #pragma comment(lib, "bcrypt.lib")    // SHA-256
+#endif
+
+// Linux: the project version (st_install's compile definition), what the exe's VERSIONINFO says on Windows.
+#if !defined(_WIN32) && !defined(ST_APP_VERSION)
+#define ST_APP_VERSION "0.0.0"
+#endif
 
 namespace st::app::updater {
 
@@ -50,12 +66,20 @@ bool endsWith(std::string_view s, std::string_view suffix) {
 
 bool isHex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 
+#ifdef _WIN32
 std::string env(const wchar_t* name) {
     wchar_t buf[2048];
     const DWORD n = GetEnvironmentVariableW(name, buf, 2048);
     return n > 0 && n < 2048 ? toUtf8(std::wstring_view(buf, n)) : std::string{};
 }
+#else
+std::string env(const wchar_t* name) {
+    const char* v = std::getenv(toUtf8(name).c_str());
+    return v ? std::string(v) : std::string{};
+}
+#endif
 
+#ifdef _WIN32
 // "Erişim engellendi" (the system message in the user's Windows language) for a Win32 error code.
 std::wstring winError(DWORD code) {
     wchar_t* msg = nullptr;
@@ -66,11 +90,13 @@ std::wstring winError(DWORD code) {
     while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' ' || text.back() == L'.')) text.pop_back();
     return text;
 }
+#endif
 
 [[noreturn]] void fail(const std::string& message) { throw std::runtime_error(message); }
 // User-facing failures: the text in the UI language, thrown as UTF-8 (toasted as is).
 [[noreturn]] void fail(std::wstring_view message) { throw std::runtime_error(toUtf8(message)); }
 
+#ifdef _WIN32
 // ---- VERSIONINFO -----------------------------------------------------------------------------------------
 std::string versionString(const fs::path& exe, const wchar_t* key) {
     DWORD ignored = 0;
@@ -98,187 +124,7 @@ std::string versionString(const fs::path& exe, const wchar_t* key) {
     }
     return {};
 }
-
-// ---- Inflate (RFC 1951), after Mark Adler's puff.c: small, strict, fast enough for a few MB --------------
-constexpr int kMaxBits = 15, kMaxLCodes = 286, kMaxDCodes = 30, kFixLCodes = 288;
-
-struct Huffman {
-    short count[kMaxBits + 1];   // number of codes of each length
-    short symbol[kFixLCodes];    // symbols ordered by code
-};
-
-// Builds a canonical Huffman table from code lengths. Returns 0 for a complete code, > 0 for an incomplete one and
-// < 0 for an over-subscribed (invalid) one.
-int construct(Huffman& h, const short* length, int n) {
-    for (short& c : h.count) c = 0;
-    for (int s = 0; s < n; ++s) ++h.count[length[s]];
-    if (h.count[0] == n) return 0;
-    int left = 1;
-    for (int len = 1; len <= kMaxBits; ++len) {
-        left <<= 1;
-        left -= h.count[len];
-        if (left < 0) return left;
-    }
-    short offs[kMaxBits + 1]{};
-    for (int len = 1; len < kMaxBits; ++len) offs[len + 1] = static_cast<short>(offs[len] + h.count[len]);
-    for (int s = 0; s < n; ++s)
-        if (length[s] != 0) h.symbol[offs[length[s]]++] = static_cast<short>(s);
-    return left;
-}
-
-class Inflater {
-public:
-    Inflater(std::string_view in, std::string& out, size_t limit) : in_(in), out_(out), limit_(limit) {}
-
-    void run() {
-        int last = 0;
-        do {
-            last = bits(1);
-            switch (bits(2)) {
-            case 0: stored(); break;
-            case 1: fixed(); break;
-            case 2: dynamic(); break;
-            default: bad();
-            }
-        } while (!last);
-    }
-
-private:
-    [[noreturn]] static void bad() { fail(tr(L"Paket bozuk (deflate verisi okunamadı).")); }
-
-    int bits(int need) {
-        uint32_t val = bitBuf_;
-        while (bitCnt_ < need) {
-            if (pos_ >= in_.size()) bad();
-            val |= static_cast<uint32_t>(static_cast<uint8_t>(in_[pos_++])) << bitCnt_;
-            bitCnt_ += 8;
-        }
-        bitBuf_ = val >> need;
-        bitCnt_ -= need;
-        return static_cast<int>(val & ((1u << need) - 1));
-    }
-
-    void stored() {
-        bitBuf_ = 0;   // to a byte boundary
-        bitCnt_ = 0;
-        if (pos_ + 4 > in_.size()) bad();
-        auto byte = [&](size_t i) { return static_cast<unsigned>(static_cast<uint8_t>(in_[i])); };
-        const unsigned len = byte(pos_) | byte(pos_ + 1) << 8;
-        const unsigned nlen = byte(pos_ + 2) | byte(pos_ + 3) << 8;
-        pos_ += 4;
-        if (len != (~nlen & 0xffffu) || pos_ + len > in_.size() || out_.size() + len > limit_) bad();
-        out_.append(in_.data() + pos_, len);
-        pos_ += len;
-    }
-
-    int decode(const Huffman& h) {
-        int code = 0, first = 0, index = 0;
-        for (int len = 1; len <= kMaxBits; ++len) {
-            code |= bits(1);
-            const int count = h.count[len];
-            if (code - count < first) return h.symbol[index + (code - first)];
-            index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
-        }
-        bad();
-    }
-
-    void codes(const Huffman& lencode, const Huffman& distcode) {
-        static constexpr short kLenBase[29] = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
-                                               31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-        static constexpr short kLenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-        static constexpr short kDistBase[30] = {1,   2,   3,   4,   5,   7,    9,    13,   17,   25,   33,   49,    65,    97,    129,
-                                                193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-        static constexpr short kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
-        for (;;) {
-            int symbol = decode(lencode);
-            if (symbol < 256) {
-                if (out_.size() >= limit_) bad();
-                out_.push_back(static_cast<char>(symbol));
-            } else if (symbol == 256) {
-                return;
-            } else {
-                symbol -= 257;
-                if (symbol >= 29) bad();
-                const size_t len = static_cast<size_t>(kLenBase[symbol] + bits(kLenExtra[symbol]));
-                const int dsym = decode(distcode);
-                if (dsym < 0 || dsym >= 30) bad();
-                const size_t dist = static_cast<size_t>(kDistBase[dsym] + bits(kDistExtra[dsym]));
-                if (dist > out_.size() || out_.size() + len > limit_) bad();
-                const size_t from = out_.size() - dist;
-                for (size_t i = 0; i < len; ++i) {
-                    const char c = out_[from + i];   // may overlap the bytes being written
-                    out_.push_back(c);
-                }
-            }
-        }
-    }
-
-    void fixed() {
-        static const auto tables = [] {
-            std::pair<Huffman, Huffman> t{};
-            short lengths[kFixLCodes];
-            int s = 0;
-            for (; s < 144; ++s) lengths[s] = 8;
-            for (; s < 256; ++s) lengths[s] = 9;
-            for (; s < 280; ++s) lengths[s] = 7;
-            for (; s < kFixLCodes; ++s) lengths[s] = 8;
-            construct(t.first, lengths, kFixLCodes);
-            for (s = 0; s < kMaxDCodes; ++s) lengths[s] = 5;
-            construct(t.second, lengths, kMaxDCodes);
-            return t;
-        }();
-        codes(tables.first, tables.second);
-    }
-
-    void dynamic() {
-        static constexpr short kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-        const int nlen = bits(5) + 257, ndist = bits(5) + 1, ncode = bits(4) + 4;
-        if (nlen > kMaxLCodes || ndist > kMaxDCodes) bad();
-        short lengths[kMaxLCodes + kMaxDCodes]{};
-        int index = 0;
-        for (; index < ncode; ++index) lengths[kOrder[index]] = static_cast<short>(bits(3));
-        for (; index < 19; ++index) lengths[kOrder[index]] = 0;
-        Huffman lencode{}, distcode{};
-        if (construct(lencode, lengths, 19) != 0) bad();   // the code-length code must be complete
-        index = 0;
-        while (index < nlen + ndist) {
-            int symbol = decode(lencode);
-            if (symbol < 16) {
-                lengths[index++] = static_cast<short>(symbol);
-                continue;
-            }
-            short len = 0;
-            if (symbol == 16) {
-                if (index == 0) bad();
-                len = lengths[index - 1];
-                symbol = 3 + bits(2);
-            } else if (symbol == 17) {
-                symbol = 3 + bits(3);
-            } else {
-                symbol = 11 + bits(7);
-            }
-            if (index + symbol > nlen + ndist) bad();
-            while (symbol--) lengths[index++] = len;
-        }
-        if (lengths[256] == 0) bad();   // no end-of-block code
-        // An incomplete code is only allowed when it has a single code (RFC 1951 / zlib behaviour).
-        int err = construct(lencode, lengths, nlen);
-        if (err && (err < 0 || nlen != lencode.count[0] + lencode.count[1])) bad();
-        err = construct(distcode, lengths + nlen, ndist);
-        if (err && (err < 0 || ndist != distcode.count[0] + distcode.count[1])) bad();
-        codes(lencode, distcode);
-    }
-
-    std::string_view in_;
-    std::string& out_;
-    size_t limit_;
-    size_t pos_ = 0;
-    uint32_t bitBuf_ = 0;
-    int bitCnt_ = 0;
-};
+#endif
 
 uint32_t rd16(const std::string& s, size_t o) {
     return static_cast<uint32_t>(static_cast<uint8_t>(s[o])) | static_cast<uint32_t>(static_cast<uint8_t>(s[o + 1])) << 8;
@@ -303,6 +149,7 @@ void writeFile(const fs::path& file, std::string_view data) {
     if (f.fail()) fail(i18n::format(tr(L"{} yazılamadı."), {file.filename().wstring()}));
 }
 
+#ifdef _WIN32
 // MoveFileEx with a few retries while an antivirus scanner or the exiting process briefly holds the file.
 bool moveRetry(const fs::path& from, const fs::path& to) {
     for (int attempt = 0;; ++attempt) {
@@ -319,6 +166,14 @@ bool moveRetry(const fs::path& from, const fs::path& to) {
 bool iequalsW(std::wstring_view a, std::wstring_view b) {
     return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
 }
+#else
+bool iequalsW(std::wstring_view a, std::wstring_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (std::towupper(static_cast<wint_t>(a[i])) != std::towupper(static_cast<wint_t>(b[i]))) return false;
+    return true;
+}
+#endif
 
 } // namespace
 
@@ -394,9 +249,22 @@ std::string normalizeVersion(std::string_view tag) {
     return t;
 }
 
+#ifdef _WIN32
 std::string fileProductVersion(const fs::path& exe) { return versionString(exe, L"ProductVersion"); }
 std::string fileProductName(const fs::path& exe) { return versionString(exe, L"ProductName"); }
+#else
+// An ELF has no version resource: the running exe's is the build's, any other is unknown.
+std::string fileProductVersion(const fs::path& exe) {
+    std::error_code ec;
+    return fs::equivalent(exe, currentExe(), ec) ? std::string(ST_APP_VERSION) : std::string{};
+}
+std::string fileProductName(const fs::path& exe) {
+    std::error_code ec;
+    return fs::equivalent(exe, currentExe(), ec) ? std::string("ShadeTube") : std::string{};
+}
+#endif
 
+#ifdef _WIN32
 fs::path currentExe() {
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
@@ -409,17 +277,35 @@ fs::path currentExe() {
         buf.resize(buf.size() * 2);
     }
 }
+#else
+fs::path currentExe() {
+    std::error_code ec;
+    fs::path p = fs::read_symlink("/proc/self/exe", ec);
+    return ec ? fs::path{} : p;
+}
+#endif
 
 const std::string& currentVersion() {
     static const std::string version = [] {
         if (std::string o = env(L"SHADETUBE_VERSION_OVERRIDE"); !o.empty()) return normalizeVersion(o);
+#ifdef _WIN32
         const std::string v = fileProductVersion(currentExe());
+#else
+        const std::string v = ST_APP_VERSION;
+#endif
         return v.empty() ? std::string("0.0.0") : normalizeVersion(v);
     }();
     return version;
 }
 
+#ifdef _WIN32
 std::string fileMyWaveVersion(const fs::path& exe) { return versionString(exe, L"MyWaveVersion"); }
+#else
+std::string fileMyWaveVersion(const fs::path& exe) {
+    std::error_code ec;
+    return fs::equivalent(exe, currentExe(), ec) ? std::string(ST_MYWAVE_VERSION) : std::string{};
+}
+#endif
 const std::string& currentMyWaveVersion() {
     static const std::string version = fileMyWaveVersion(currentExe());
     return version;
@@ -544,6 +430,8 @@ const Asset* pickAsset(const Release& r) {
 bool selfUpdateEnabled() noexcept {
 #ifdef ST_UPDATER_PROTOCOL_TEST
     return true;  // Only the standalone updater protocol test binary, never the player/setup.
+#elif !defined(_WIN32)
+    return false; // No in-app MyWave update on Linux.
 #else
     // Explicit opt-in for a disposable profile; the public/default build remains fail-closed.
     wchar_t optIn[2]{};
@@ -660,6 +548,21 @@ void download(const std::string& url, const fs::path& out, const ProgressFn& pro
     if (file.fail()) fail(tr(L"İndirilen dosya diske yazılamadı."));
 }
 
+#ifndef _WIN32
+std::string sha256File(const fs::path& file) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) fail(i18n::format(tr(L"{} okunamadı."), {file.filename().wstring()}));
+    GChecksum* sum = g_checksum_new(G_CHECKSUM_SHA256);
+    std::vector<char> buf(1 << 16);
+    while (f) {
+        f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        if (const auto n = f.gcount(); n > 0) g_checksum_update(sum, reinterpret_cast<const guchar*>(buf.data()), static_cast<gssize>(n));
+    }
+    std::string hex = g_checksum_get_string(sum);   // lowercase
+    g_checksum_free(sum);
+    return hex;
+}
+#else
 std::string sha256File(const fs::path& file) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
@@ -687,6 +590,8 @@ std::string sha256File(const fs::path& file) {
     return hex;
 }
 
+#endif
+
 uint32_t crc32(const void* data, size_t size, uint32_t crc) {
     static const auto table = [] {
         std::array<uint32_t, 256> t{};
@@ -705,8 +610,11 @@ uint32_t crc32(const void* data, size_t size, uint32_t crc) {
 
 std::string inflate(std::string_view compressed, size_t expectedSize) {
     std::string out;
-    out.reserve(expectedSize);
-    Inflater(compressed, out, expectedSize).run();
+    try {
+        out = inflateRaw(compressed, expectedSize);   // core/Inflate
+    } catch (const InflateError&) {
+        fail(tr(L"Paket bozuk (deflate verisi okunamadı)."));
+    }
     if (out.size() != expectedSize) fail(tr(L"Paket bozuk (beklenen boyut tutmuyor)."));
     return out;
 }
@@ -777,6 +685,7 @@ void extractZipEntry(const fs::path& zip, std::string_view fileName, const fs::p
     writeFile(out, content);
 }
 
+#ifdef _WIN32
 void verifyExe(const fs::path& exe, std::string_view expectedVersion) {
     std::ifstream f(exe, std::ios::binary);
     std::string head(4096, '\0');
@@ -806,6 +715,7 @@ void verifyExe(const fs::path& exe, std::string_view expectedVersion) {
                              : i18n::format(tr(L"İndirilen dosyanın sürümü {}, beklenen {}."), {toWide(version), expected}));
     }
 }
+#endif
 
 void verifyMyWaveExe(const fs::path& exe, std::string_view expectedMyWaveVersion) {
     // Keep the upstream PE/ProductName checks, but require an independent fork version marker as well.
@@ -823,10 +733,12 @@ std::mutex g_recordMutex;   // the record is read / rewritten from worker thread
 
 fs::path recordPath() { return paths::appData() / L"update-leftovers.txt"; }
 
+#ifdef _WIN32
 bool samePath(const fs::path& a, const fs::path& b) {
     std::error_code ec;
     return iequalsW(a.lexically_normal().wstring(), b.lexically_normal().wstring()) || fs::equivalent(a, b, ec);
 }
+#endif
 
 std::vector<fs::path> readRecordLocked() {
     std::vector<fs::path> entries;
@@ -839,6 +751,7 @@ std::vector<fs::path> readRecordLocked() {
     return entries;
 }
 
+#ifdef _WIN32
 void writeRecordLocked(const std::vector<fs::path>& entries) {
     std::error_code ec;
     if (entries.empty()) {
@@ -877,6 +790,7 @@ void forgetLeftover(const fs::path& p) {
         ST_LOG_WARN("update", "leftover record: {}", e.what());   // a stale entry is harmless: it is re-checked later
     }
 }
+#endif
 
 // `name` = prefix + digits (or digit groups joined by '-', when `groups`) + suffix, case-insensitive.
 bool numbered(std::wstring_view name, std::wstring_view prefix, std::wstring_view suffix, bool groups) {
@@ -901,6 +815,7 @@ bool isUpdaterFileName(const fs::path& name) {
            numbered(n, L"ShadeTube.new-", L".exe", true) || numbered(n, L"ShadeTube.update-", L".zip", true);
 }
 
+#ifdef _WIN32
 fs::path swapExe(const fs::path& target, const fs::path& replacement) {
     // The previous exe is parked under the first free name; existing files (a user's own ShadeTube.old.exe, a leftover
     // still in use) are never deleted or overwritten here.
@@ -1050,5 +965,14 @@ bool cleanupAfterUpdate(const fs::path& exe, int timeoutMs) {
         Sleep(500);
     }
 }
+#else
+// Linux: no in-app install (see the top); the About page never offers it.
+void verifyExe(const fs::path&, std::string_view) { fail(std::string("in-app update is not available on Linux")); }
+fs::path swapExe(const fs::path&, const fs::path&) { fail(std::string("in-app update is not available on Linux")); }
+void downloadAndInstall(const Release&, const fs::path&, const ProgressFn&, const CancelToken&) {
+    fail(std::string("in-app update is not available on Linux"));
+}
+bool cleanupAfterUpdate(const fs::path&, int) { return false; }
+#endif
 
 } // namespace st::app::updater

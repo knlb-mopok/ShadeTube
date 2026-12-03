@@ -4,12 +4,24 @@
 #include "core/Http.h"
 #include "core/I18n.h"
 #include "core/Log.h"
+#include "core/Proxy.h"
+#include "core/SafeFile.h"
 #include "core/Utf.h"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+#else
+// Linux: libcurl for radio-browser.info (core/Http prepareCurl: the shared pool and the proxy), POSIX name lookups,
+// GLib's Unicode case.
+#include <curl/curl.h>
+#include <glib.h>
+#include <libintl.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -21,8 +33,10 @@
 #include <sstream>
 #include <unordered_set>
 
+#ifdef _WIN32
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "ws2_32.lib")   // GetAddrInfoW / GetNameInfoW (server discovery by DNS)
+#endif
 
 namespace st::app::radio {
 
@@ -360,15 +374,49 @@ bool isStationId(std::string_view id) { return id.size() > kIdPrefix.size() && i
 
 std::string uuidOf(std::string_view id) { return isStationId(id) ? std::string(id.substr(kIdPrefix.size())) : std::string(); }
 
+#ifndef _WIN32
+// Linux: the country's name from iso-codes (/usr/share/iso-codes/json/iso_3166-1.json: the common name when it has
+// one), translated by its gettext catalog into the desktop's language, as Windows' GEO_FRIENDLYNAME is in its display
+// language. "" when iso-codes is not installed (the station's English name then).
+std::string isoCountryName(const std::string& code) {
+    static const std::unordered_map<std::string, std::string> names = [] {
+        std::unordered_map<std::string, std::string> out;
+        std::ifstream in("/usr/share/iso-codes/json/iso_3166-1.json", std::ios::binary);
+        if (!in) return out;
+        const json j = json::parse(in, nullptr, false);
+        const auto list = j.is_object() ? j.find("3166-1") : j.end();
+        if (!j.is_object() || list == j.end() || !list->is_array()) return out;
+        for (const auto& c : *list) {
+            if (!c.is_object()) continue;
+            const std::string alpha2 = c.value("alpha_2", std::string());
+            std::string name = c.value("common_name", std::string());
+            if (name.empty()) name = c.value("name", std::string());
+            if (alpha2.size() == 2 && !name.empty()) out.emplace(alpha2, std::move(name));
+        }
+        bind_textdomain_codeset("iso_3166-1", "UTF-8");
+        return out;
+    }();
+    std::string key = code;
+    for (char& c : key)
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    const auto it = names.find(key);
+    return it == names.end() ? std::string() : std::string(dgettext("iso_3166-1", it->second.c_str()));
+}
+#endif
+
 std::wstring countryName(const std::string& code, const std::string& fallback) {
     static std::mutex mu;
     static std::unordered_map<std::string, std::wstring> cache;
     if (code.size() == 2) {
         std::lock_guard lock(mu);
         if (auto it = cache.find(code); it != cache.end()) return it->second;
-        wchar_t buf[128];
         std::wstring name;
+#ifdef _WIN32
+        wchar_t buf[128];
         if (GetGeoInfoEx(const_cast<wchar_t*>(toWide(code).c_str()), GEO_FRIENDLYNAME, buf, 128) > 0) name = buf;
+#else
+        name = toWide(isoCountryName(code));
+#endif
         if (!name.empty()) {
             cache.emplace(code, name);
             return name;
@@ -381,7 +429,11 @@ std::wstring genreLabel(std::string_view tag) {
     if (const wchar_t* label = knownGenre(tag)) return label;
     std::wstring w = toWide(tag);
     // Tags are mostly English / Spanish: capitalized without the Turkish casing rules ("information" -> "Information").
+#ifdef _WIN32
     if (!w.empty()) LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, w.data(), 1, w.data(), 1, nullptr, nullptr, 0);
+#else
+    if (!w.empty()) w[0] = static_cast<wchar_t>(g_unichar_toupper(static_cast<gunichar>(w[0])));
+#endif
     return w;
 }
 
@@ -462,6 +514,7 @@ bool validBody(std::string_view body, bool list) {
     return json::accept(body);
 }
 
+#ifdef _WIN32
 class Handle {
 public:
     explicit Handle(HINTERNET h) : h_(h) {}
@@ -476,14 +529,10 @@ private:
     HINTERNET h_;
 };
 
+// The session for the app-wide proxy setting now (core/Proxy).
 HINTERNET session() {
-    static const HINTERNET s = [] {
-        HINTERNET h = WinHttpOpen(L"ShadeTube", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!h)   // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY needs Windows 8.1+
-            h = WinHttpOpen(L"ShadeTube", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        return h;
-    }();
-    return s;
+    static proxy::SessionSet sessions(L"ShadeTube");
+    return static_cast<HINTERNET>(sessions.get());
 }
 
 std::wstring queryHeader(HINTERNET req, DWORD info) {
@@ -508,7 +557,8 @@ std::string perform(const std::string& url, const std::string& userAgent, Clock:
         return Unreachable(e == ERROR_WINHTTP_TIMEOUT ? std::format("timed out ({})", stage)
                                                       : std::format("{} failed (WinHTTP {})", stage, e));
     };
-    if (!session()) throw Unreachable("WinHTTP unavailable");
+    const HINTERNET ses = session();
+    if (!ses) throw Unreachable("WinHTTP unavailable");
 
     const std::wstring wide = toWide(url);
     URL_COMPONENTS parts{};
@@ -520,7 +570,7 @@ std::string perform(const std::string& url, const std::string& userAgent, Clock:
     if (parts.lpszExtraInfo) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
     if (path.empty()) path = L"/";
 
-    Handle con(WinHttpConnect(session(), host.c_str(), parts.nPort, 0));
+    Handle con(WinHttpConnect(ses, host.c_str(), parts.nPort, 0));
     if (!con) throw failed("connect");
     Handle req(WinHttpOpenRequest(con, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                   parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
@@ -562,9 +612,118 @@ std::string perform(const std::string& url, const std::string& userAgent, Clock:
     }
     return body;
 }
+#else
+// Linux: one GET through libcurl with WinHTTP's contract above: the whole request within `deadline` (at most 60 s),
+// cookies off, any content coding decoded (the cap counts decoded bytes), redirects followed (http / https only),
+// a 5xx / 429 or a transport failure = Unreachable (the next server is tried), another non-2xx = RadioError.
+struct Transfer {
+    std::string body;
+    const CancellationToken* ct = nullptr;
+    Clock::time_point deadline;
+    bool tooLarge = false;
+    bool checkedLength = false;
+    CURL* easy = nullptr;
+};
 
-// Reverse DNS of all.api.radio-browser.info: the documented way to list the servers when json/servers fails.
+size_t onBody(char* data, size_t size, size_t count, void* user) {
+    auto* t = static_cast<Transfer*>(user);
+    const size_t n = size * count;
+    if (!t->checkedLength) {   // the headers are in: a declared length over the cap ends it before any body
+        t->checkedLength = true;
+        curl_off_t length = -1;
+        if (curl_easy_getinfo(t->easy, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length) == CURLE_OK && length > static_cast<curl_off_t>(kMaxBody)) {
+            t->tooLarge = true;
+            return 0;
+        }
+    }
+    if (t->body.size() + n > kMaxBody) {
+        t->tooLarge = true;
+        return 0;
+    }
+    t->body.append(data, n);
+    return n;
+}
+
+int onProgress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    const auto* t = static_cast<const Transfer*>(user);
+    return t->ct->isCancellationRequested() || Clock::now() >= t->deadline ? 1 : 0;
+}
+
+std::string perform(const std::string& url, const std::string& userAgent, Clock::time_point deadline, const CancellationToken& ct) {
+    ct.throwIfCancellationRequested();
+    const auto leftMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    if (leftMs <= 0) throw Unreachable("timed out (connect)");
+    const long timeout = static_cast<long>(std::min<long long>(leftMs, 60000));
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) throw RadioError("invalid URL");
+
+    CURL* easy = curl_easy_init();
+    if (!easy) throw Unreachable("libcurl unavailable");
+    Transfer t;
+    t.ct = &ct;
+    t.deadline = deadline;
+    t.easy = easy;
+    char errorBuffer[CURL_ERROR_SIZE] = {};
+    http::prepareCurl(easy, url);
+    curl_easy_setopt(easy, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(easy, CURLOPT_USERAGENT, userAgent.c_str());
+    curl_slist* headers = curl_slist_append(nullptr, "Accept: application/json");
+    curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(easy, CURLOPT_MAXREDIRS, static_cast<long>(http::kMaxRedirects));
+    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, timeout);
+    curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, timeout);
+    curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, onBody);
+    curl_easy_setopt(easy, CURLOPT_WRITEDATA, &t);
+    curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, onProgress);
+    curl_easy_setopt(easy, CURLOPT_XFERINFODATA, &t);
+    curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errorBuffer);
+    const CURLcode code = curl_easy_perform(easy);
+    proxy::reportCurl(easy, static_cast<int>(code));
+    long status = 0;
+    curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(easy);
+    curl_slist_free_all(headers);
+
+    ct.throwIfCancellationRequested();
+    const char* stage = status == 0 ? "connect" : "read";   // no response at all / the body broke off
+    auto failed = [&] {
+        if (code == CURLE_OPERATION_TIMEDOUT || code == CURLE_ABORTED_BY_CALLBACK)
+            return Unreachable(std::format("timed out ({})", status == 0 ? "connect" : "body"));
+        return Unreachable(std::format("{} failed (curl {}: {})", stage, static_cast<int>(code),
+                                       *errorBuffer ? errorBuffer : curl_easy_strerror(code)));
+    };
+    if (status == 0) throw failed();
+    if (status >= 500 || status == 429) throw Unreachable(std::format("HTTP {}", status));
+    if (status < 200 || status >= 300) throw RadioError(std::format("radio-browser.info: HTTP {}", status));
+    if (t.tooLarge) throw RadioError("radio-browser.info: response too large");
+    if (code != CURLE_OK) throw failed();
+    return std::move(t.body);
+}
+#endif
+
+// Reverse DNS of all.api.radio-browser.info: the documented way to list the servers when json/servers fails. Not
+// through a proxy (HTTP / SOCKS5): these would be DNS queries of this PC, around it; the built-in list serves then.
 std::vector<std::string> dnsServers() {
+    if (proxy::named()) return {};
+#ifndef _WIN32
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (getaddrinfo("all.api.radio-browser.info", "443", &hints, &res) != 0 || !res) return {};
+    std::vector<std::string> out;
+    for (const addrinfo* p = res; p; p = p->ai_next) {
+        char host[NI_MAXHOST] = {};
+        if (getnameinfo(p->ai_addr, p->ai_addrlen, host, NI_MAXHOST, nullptr, 0, NI_NAMEREQD) != 0) continue;
+        std::string name = asciiLower(host);
+        if (name.ends_with(".api.radio-browser.info") && std::find(out.begin(), out.end(), name) == out.end())
+            out.push_back(std::move(name));
+    }
+    freeaddrinfo(res);
+    return out;
+#else
     static const bool wsa = [] {
         WSADATA data{};
         return WSAStartup(MAKEWORD(2, 2), &data) == 0;
@@ -586,6 +745,7 @@ std::vector<std::string> dnsServers() {
     }
     FreeAddrInfoW(res);
     return out;
+#endif
 }
 
 std::string encodeUuids(const std::vector<std::string>& uuids, size_t from, size_t to) {
@@ -845,13 +1005,12 @@ void Store::load(const std::filesystem::path& file) {
     country_.clear();
     dirty_ = false;
     ++revision_;
-    std::ifstream f(file, std::ios::binary);
-    if (!f) return;   // first run
-    std::stringstream ss;
-    ss << f.rdbuf();
+    // Not JSON (a power cut, a bad disk): set aside as radio.json.corrupt and the previous copy (.old) loaded
+    // (core/SafeFile). Missing: the first run.
+    const auto loaded = safefile::readJson(file);
+    if (!loaded) return;
     try {
-        const json j = json::parse(ss.str());
-        if (!j.is_object()) throw RadioError("not an object");
+        const json& j = *loaded;
         favorites_ = stationList(j, "favorites");
         recent_ = stationList(j, "recent");
         queue_ = stationList(j, "queue");
@@ -861,7 +1020,6 @@ void Store::load(const std::filesystem::path& file) {
         if (country_.size() != 2) country_.clear();
     } catch (const std::exception& e) {
         // Kept as radio.json.bad, so the next save (which writes only what could be read) loses nothing.
-        f.close();
         auto bad = file;
         bad += L".bad";
         std::error_code ec;
@@ -881,28 +1039,10 @@ bool Store::save() {
                     {"recent", listJson(recent_)},
                     {"queue", listJson(queue_)}};
     const std::string data = j.dump(-1, ' ', false, json::error_handler_t::replace);   // never throws on bad UTF-8
-    auto tmp = file_;
-    tmp += L".tmp";
-    std::error_code ec;
-    std::filesystem::create_directories(file_.parent_path(), ec);
-    {
-        // On the disk before the rename (WRITE_THROUGH only makes the rename durable): a power loss right after a save
-        // must not leave a radio.json of zeros. A full disk shows up here too, before the good file is replaced.
-        const HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        DWORD written = 0;
-        bool ok = h != INVALID_HANDLE_VALUE && WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
-                  written == data.size() && FlushFileBuffers(h);
-        const DWORD error = ok ? 0 : GetLastError();
-        if (h != INVALID_HANDLE_VALUE) ok = CloseHandle(h) && ok;
-        if (!ok) {
-            ST_LOG_ERROR("iradio", "failed to write radio.json (error {})", error);
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-    }
-    if (!MoveFileExW(tmp.c_str(), file_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        ST_LOG_ERROR("iradio", "failed to replace radio.json (error {})", GetLastError());
-        std::filesystem::remove(tmp, ec);
+    // core/SafeFile: on the disk before the rename (a power loss right after a save must not leave a radio.json of
+    // zeros; a full disk shows up before the good file is replaced), the previous file kept as .old.
+    if (!safefile::write(file_, data)) {
+        ST_LOG_ERROR("iradio", "failed to save radio.json");
         return false;
     }
     dirty_ = false;

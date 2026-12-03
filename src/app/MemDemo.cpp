@@ -4,6 +4,7 @@
 #include "app/AppContext.h"
 #include "app/MemProfile.h"
 #include "app/Router.h"
+#include "app/Visualizer.h"
 #include "core/Log.h"
 #include "core/MemoryStats.h"
 #include "core/Paths.h"
@@ -15,7 +16,11 @@
 #include "ui/Anim.h"
 #include "ui/Window.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "app/WinCompat_linux.h"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -140,6 +145,26 @@ void report(const std::string& label) {
 void wheel(int notches) {
     auto* w = ctx().window;
     if (!w) return;
+#ifndef _WIN32
+    // Linux: one notch every 60 ms on the UI thread (a GLib timer), at the same point as on Windows.
+    static int left = 0;
+    static float delta = 0;
+    static UINT_PTR timer = 0;
+    left = notches < 0 ? -notches : notches;
+    delta = notches < 0 ? 1.f : -1.f;
+    if (timer) KillTimer(nullptr, timer);
+    timer = SetTimer(nullptr, 0, 60, [](HWND, UINT, UINT_PTR id, DWORD) {
+        auto* win = ctx().window;
+        if (!win || left <= 0) {
+            KillTimer(nullptr, id);
+            timer = 0;
+            return;
+        }
+        --left;
+        const ui::Rect r = win->clientRect();
+        win->simulateWheel({r.w * 0.6f, r.h * 0.5f}, delta);
+    });
+#else
     RECT rc{};
     GetClientRect(w->hwnd(), &rc);
     POINT pt{static_cast<LONG>(rc.right * 0.6), rc.bottom / 2};
@@ -162,6 +187,7 @@ void wheel(int notches) {
         },
         new std::tuple<HWND, POINT, int, short>(h, pt, n, delta), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (thread) CloseHandle(thread);
+#endif
 }
 
 void run(const Step& s) {
@@ -184,6 +210,10 @@ void run(const Step& s) {
         if (c.toggleNowPlaying) c.toggleNowPlaying(false);
     } else if (s.action == "next") {
         if (c.player) c.player->next();
+    } else if (s.action == "viz") {   // the visualizer opened / closed (app/Visualizer)
+        Visualizer::toggle();
+    } else if (s.action == "fullscreen" || s.action == "windowed") {
+        if (c.window) c.window->setFullscreen(s.action == "fullscreen");
     } else if (s.action == "tray") {
         call(g_hooks.tray);
     } else if (s.action == "show") {
@@ -191,7 +221,11 @@ void run(const Step& s) {
     } else if (s.action == "minimize") {
         if (c.window) c.window->minimize();
     } else if (s.action == "restore") {
+#ifdef _WIN32
         if (c.window) ShowWindow(c.window->hwnd(), SW_RESTORE);
+#else
+        if (c.window) c.window->show(SW_RESTORE);
+#endif
     } else if (s.action == "mini") {
         call(g_hooks.mini);
     } else if (s.action == "miniclose") {
@@ -202,12 +236,18 @@ void run(const Step& s) {
     } else if (s.action == "gputrim") {
         gfx::Device::get().trimPool();
         g_afterStep = "gputrim";
+#ifdef _WIN32
     } else if (s.action == "gpuclear") {
         if (auto* d = gfx::Device::get().d2dDevice()) d->ClearResources(0);
         g_afterStep = "gpuclear";
     } else if (s.action == "d2dcache") {   // Direct2D's texture cache budget in MB (gfx::Device sets 24)
         if (auto* d = gfx::Device::get().d2dDevice()) d->SetMaximumTextureMemory(std::stoull(s.arg) << 20);
         g_afterStep = "d2dcache";
+#else
+    } else if (s.action == "gpuclear" || s.action == "d2dcache") {   // Direct2D's caches: none on Linux (cairo)
+        ST_LOG_WARN("memdemo", "{}: Direct2D only (Windows)", s.action);
+        return;
+#endif
     } else if (s.action == "report") {
         report(s.arg);
     } else if (s.action == "frames") {   // only the frame times since the last report / frames step
@@ -251,9 +291,14 @@ void schedule(Hooks hooks) {
     g_startedAt = ui::frame::realNow();
     g_active = true;
     std::string all = toUtf8(spec);
+#ifdef _WIN32
+    const std::filesystem::path file(spec);
+#else
+    const std::filesystem::path file(all);   // UTF-8 (a wide path would be converted through the C locale)
+#endif
     std::error_code ec;
-    if (std::filesystem::is_regular_file(std::filesystem::path(spec), ec)) {   // a file of steps
-        std::ifstream f{std::filesystem::path(spec)};
+    if (std::filesystem::is_regular_file(file, ec)) {   // a file of steps
+        std::ifstream f{file};
         std::stringstream ss;
         ss << f.rdbuf();
         all = ss.str();

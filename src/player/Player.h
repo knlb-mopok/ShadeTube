@@ -6,6 +6,8 @@
 #include "core/Async.h"
 #include "core/Settings.h"
 #include "catalog/Models.h"
+#include "player/RemoteOutput.h"
+#include "player/Queues.h"   // PlayContext, the queue set (several queues)
 #include "youtube/MatchService.h"
 
 #include <cstdint>
@@ -21,11 +23,6 @@ using catalog::Track;
 class AudioCache;
 
 enum class Status { Idle, Resolving, Buffering, Playing, Paused, Error };
-
-struct PlayContext {
-    std::string uri;          // "album:<mbid>", "artist:<mbid>", "playlist:local:<id>", "liked", "search", ...
-    std::wstring name;        // shown in the queue header ("Gece Sürüşü")
-};
 
 class Player {
 public:
@@ -58,7 +55,15 @@ public:
     void jumpTo(int orderIndex);                  // index in upcoming()/play order
     void removeAt(int orderIndex);
     void move(int fromOrderIndex, int toOrderIndex);
+    // Akıllı sırala (app/SmartReorder): the slots after the playing one in a new order, at once (one notify).
+    // `itemsInOrder`: items() indexes, a permutation of what follows the current slot. False when it isn't one, or
+    // while a command filter (Birlikte dinle) decides over the queue.
+    bool reorderUpcoming(const std::vector<int>& itemsInOrder);
     void clearQueue();                            // keeps the current track
+    // Undo of clearQueue() (the toast's "Geri al"): `order` and `pos` are order() / currentOrderIndex() from before it.
+    // The same item must still be playing from the same items; what was added since goes after the restored order.
+    // False (nothing changes) otherwise, or when the command filter refuses it (a listen-together guest).
+    bool restoreOrder(const std::vector<int>& order, int pos);
     void setVolume(float v);
     // Pushes Ayarlar > SES to the engine (equalizer, output device). Crossfade and loudness normalisation are read
     // from Settings for every track as it is loaded / preloaded.
@@ -67,6 +72,15 @@ public:
     // own (Settings::musicSpeed / podcastSpeed). Applies at once; live radio always plays at 1.
     void setSpeed(float speed);
     float speed() const;
+    // Headphone correction per output device (endpoint id -> profile; app/AutoEq): the engine applies the open device's.
+    void setDeviceEq(std::map<std::wstring, audio::PeqProfile> profiles) { engine_->setDeviceEq(std::move(profiles)); }
+    // Speech processing (silence trimming, voice boost) of an item, asked when it is opened (UI thread; podcast
+    // episodes). refreshSpeech() asks again for the current item and applies the answer at once.
+    std::function<audio::SpeechDsp(const Track&)> speechFor;
+    void refreshSpeech();
+    // Listener time silence trimming has saved since the start (ms; app/PodcastsPage attributes it to shows). Nothing is
+    // trimmed on a cast device, so it stands still while one plays.
+    int64_t silenceTrimmedMs() const { return engine_->silenceTrimmedMs(); }
     void setShuffle(bool on);
     void setRepeat(RepeatMode mode);
     void cycleRepeat();
@@ -86,22 +100,23 @@ public:
     const youtube::StreamInfo& currentStream() const { return stream_; }
     bool shuffle() const { return shuffle_; }
     RepeatMode repeat() const { return repeat_; }
-    float volume() const { return engine_->volume(); }
+    // This PC's volume, or the cast device's while one plays (setRemoteOutput).
+    float volume() const { return remote_ ? remote_->volume() : engine_->volume(); }
 
     int64_t positionMs() const;
     int64_t durationMs() const;
     float bufferedFraction() const;
-    bool spectrum(float* bands, int count) const { return engine_->spectrum(bands, count); }
+    bool spectrum(float* bands, int count) const { return !remote_ && engine_->spectrum(bands, count); }
     // The engine's waveform tap (the visualizer, app/Visualizer): the latest mono samples of what plays.
     bool waveform(float* samples, int count, audio::AudioEngine::WaveInfo* info = nullptr) const {
-        return engine_->waveform(samples, count, info);
+        return !remote_ && engine_->waveform(samples, count, info);
     }
     // The heard position with its time stamp and rate (video mode follows it). Its tag is the current item's while
     // clockTag() == clock().tag; otherwise the current item is not audible yet (loading, a crossfade not yet heard).
-    audio::AudioEngine::Clock clock() const { return engine_->clock(); }
+    audio::AudioEngine::Clock clock() const { return remote_ ? remote_->clock() : engine_->clock(); }
     uint64_t clockTag() const { return currentTag_; }
     std::string lastError() const { return lastError_; }
-    size_t bufferedBytes() const { return engine_->bufferedBytes(); }
+    size_t bufferedBytes() const { return remote_ ? 0 : engine_->bufferedBytes(); }
     // What the audio output does now (exclusive or shared mode, the device format; Ayarlar > Ses).
     audio::OutputInfo outputInfo() const { return engine_->outputInfo(); }
 
@@ -170,7 +185,7 @@ public:
     const std::wstring& liveTitle() const { return liveTitle_; }
     std::function<void(const std::wstring& title)> onLiveTitle;
     // Codec, bitrate, station name (icy-name), buffer and reconnect count of the live item (active = false otherwise).
-    audio::LiveInfo liveInfo() const { return engine_->liveInfo(); }
+    audio::LiveInfo liveInfo() const { return remote_ ? audio::LiveInfo{} : engine_->liveInfo(); }
     // A live item failed for good (UI thread, before the error toast and the move to the next item): kind is
     // UnsupportedFormat for a codec / container this engine can't play (see AudioEngine::supportsLiveCodec) and
     // Network when the station could not be reached or kept dropping.
@@ -184,6 +199,7 @@ public:
         std::string url;
         std::string mimeType;          // "" = let Media Foundation sniff
         int64_t contentLength = 0;     // 0 = probed by the first request
+        std::string userAgent;         // the stream's User-Agent (StreamSource::userAgent); "" = the engine's default
         std::function<DirectStream(const YoutubeExplode::CancellationToken&)> resolve;
     };
     std::function<std::optional<DirectStream>(const Track&)> directStreamFor;
@@ -203,11 +219,14 @@ public:
     enum class Command {
         PlayContext, ReplaceUpcoming, PlayNext, Enqueue, InsertAt, Extend, Play, Pause, TogglePause, Next, Previous,
         Seek, JumpTo, RemoveAt, Move, ClearQueue, Shuffle, Repeat, Speed, UseMatch,
+        SwitchQueue,   // another queue plays (switchQueue, newQueue, deleting the active one)
+        EditQueues,    // the queue set changes, not what plays (rename, delete another one, move the upcoming songs out)
     };
     struct CommandArgs {
         const std::vector<Track>* tracks = nullptr;   // PlayContext / ReplaceUpcoming / Enqueue / InsertAt / Extend;
                                                       // PlayNext: its one track
-        int index = -1;                               // PlayContext: start index; JumpTo / RemoveAt / Move: the slot
+        int index = -1;                               // PlayContext: start index; JumpTo / RemoveAt / Move: the slot;
+                                                      // SwitchQueue / EditQueues: the queue (-1: moving songs out)
         int to = -1;                                  // Move: target slot
         int64_t ms = 0;                               // Seek
     };
@@ -225,6 +244,21 @@ public:
     // Replaces the queue with `tracks` and loads `startIndex` at `startMs`, playing or paused (`autoplay`); no shuffle
     // pick, no resume position. A guest follows the host's queue and position this way.
     void playContextAt(std::vector<Track> tracks, int startIndex, PlayContext context, int64_t startMs, bool autoplay);
+    // A listen-together guest: its song changes follow the host's, so AutoMix falls back to the smart crossfade (a
+    // beat-matched overlap would stretch the drift between them). Takes effect from the next song prepared.
+    void setFollowingHost(bool on) { followingHost_ = on; }
+    // An AutoMix transition is playing now (the player bar's "AUTOMIX" badge). Cheap; UI thread. Never on a cast device.
+    bool automixing() const { return !remote_ && engine_->automixing(); }
+
+    // ---- Cast to device (app/Casting) --------------------------------------------------------------------------------
+    // Items play on `output` instead of this PC's engine (nullptr: here again). What plays moves there at the same
+    // position, playing or paused as it was (`keepPlaying` false: paused, for a device that was lost); the old output
+    // stops. While an output is set the engine is silent: volume() / setVolume() are the device's (Settings::volume
+    // stays), positionMs() and clock() follow it, speed is 1 (setSpeed() does nothing), there are no previews
+    // (startPreview() refuses), no spectrum / waveform, no crossfade, and the next item is always prepared early (the
+    // device may queue it gaplessly). WebM is asked for only if the output takes it.
+    void setRemoteOutput(std::shared_ptr<RemoteOutput> output, bool keepPlaying = true);
+    RemoteOutput* remoteOutput() const { return remote_.get(); }
 
     // ---- Song preview (app/Preview) ----------------------------------------------------------------------------------
     // A short sample of `track` over whatever plays, outside the queue: resolved like any item (a download, a local
@@ -248,6 +282,29 @@ public:
     // Where a preview starts when startPreview() is given -1 (app: about 35 % in, past a known SponsorBlock segment).
     // `match` is null for a file; durationMs is the video's length when known, else the catalog's.
     std::function<int64_t(const Track& track, const youtube::Match* match, int64_t durationMs)> previewStartFor;
+
+    // ---- Several queues (player/Queues.h) -----------------------------------------------------------------------------
+    // Everything above works on the active queue. The others keep their songs, play order, slot, position, context,
+    // shuffle and repeat (shuffle and repeat are per queue: the active queue's are Settings::shuffle / repeat).
+    // Switching changes what plays: the queue left keeps its song and position; the queue switched to continues with
+    // its own song from its own position when something was playing (or loading to play), else it shows that song
+    // paused there (like a restored session: nothing loads until play). An empty queue stops playback. The set is part
+    // of session.json (saveSession / restoreSession) and is saved on every change.
+    const QueueSet& queues() const { return queues_; }
+    bool switchQueue(int index);                       // false: bad index, already active, or filtered
+    // A new, empty queue that becomes the active one (what played stays in its own queue, paused there). Returns its
+    // index; -1 at QueueSet::kMax queues (or filtered).
+    int newQueue(std::wstring name = {});
+    // "Kuyruğu yeni sıraya taşı": the songs after the playing one leave this queue for a new one (its first song is the
+    // one that would have played next; same context, shuffle and repeat). The playing song goes on and this queue ends
+    // after it. Returns the new queue's index; -1 at the limit, with nothing to move, or filtered.
+    int moveUpcomingToNewQueue(std::wstring name = {});
+    bool renameQueue(int index, std::wstring name);
+    // Removes a queue; the active one is left first for its neighbour (the one before it, else the one after), by the
+    // switching rule. The last queue can't go.
+    bool deleteQueue(int index);
+    // The songs a queue holds (the active one: the player's own).
+    int queueSize(int index) const;
 
 private:
     // A song's stream: resolved from YouTube / a backup server, or found in the song cache (cachePath set; the stream
@@ -275,6 +332,9 @@ private:
     void maybePrefetch();
     void onEngineState(audio::State s, uint64_t tag, uint64_t at);   // at: GetTickCount64() on the engine thread
     void onEngineEnded(uint64_t finished, uint64_t next);
+    // The engine moved on to the prepared track by itself (a gapless handoff or crossfade at the current item's end): it
+    // becomes the current item, at its slot in the queue as it is now. False (prepared_ dropped) when it left the queue.
+    bool followPrepared();
     void onEngineError(audio::ErrorKind kind, const std::string& message, uint64_t tag);
     void onEngineTitle(const std::string& title, uint64_t tag);
     void clearLiveTitle();
@@ -295,10 +355,23 @@ private:
     audio::StreamSource sourceFor(const Resolution& res, uint64_t tag, int64_t durationHint, bool keep) const;
     audio::StreamSource localSource(const std::wstring& path, uint64_t tag, int64_t durationHint) const;
     int crossfadeInto(int orderIndex) const;   // crossfade length (ms) from the current item into that slot, 0 = gapless
+    audio::Transition transitionFor(const Track& t) const;   // how a crossfade into `t` mixes (Settings::transition)
     static float speedFor(const Track& t);     // the remembered speed of its kind
+    audio::SpeechDsp speechOf(const Track& t) const { return speechFor ? speechFor(t) : audio::SpeechDsp{}; }
 
     youtube::MatchService& matcher_;
     std::unique_ptr<audio::AudioEngine> engine_;
+    std::shared_ptr<RemoteOutput> remote_;   // a cast device (setRemoteOutput): items play there, the engine is idle
+    audio::EngineEvents makeEvents();       // the engine's / a remote output's events, posted to onEngine*()
+    // What plays the items: the remote output when set, else the engine.
+    uint64_t outTag() const { return remote_ ? remote_->currentTag() : engine_->currentTag(); }
+    int64_t outPosition() const { return remote_ ? remote_->positionMs() : engine_->positionMs(); }
+    int64_t outDuration() const { return remote_ ? remote_->durationMs() : engine_->durationMs(); }
+    void outOpen(const audio::StreamSource& s, const Track& track, int64_t startMs, bool autoplay);
+    void outPreload(const audio::StreamSource& s, const Track& track);
+    void outClearPreload();
+    void outStop();
+    bool webmAllowed() const { return allowWebm_ && (!remote_ || remote_->acceptsWebm()); }
     Lifetime life_;
 
     std::vector<Track> items_;
@@ -332,11 +405,12 @@ private:
     std::string lastError_;
     std::shared_ptr<YoutubeExplode::CancellationTokenSource> resolveCts_;
     std::shared_ptr<YoutubeExplode::CancellationTokenSource> prefetchCts_;
-    UINT_PTR timer_ = 0;
+    uintptr_t timer_ = 0;                // Windows: the prefetch check's SetTimer id
     bool live_ = false;                 // current item plays through liveStreamFor (internet radio)
     bool direct_ = false;               // current item plays through directStreamFor (podcast episode)
     std::wstring liveTitle_;            // ICY StreamTitle of the current live item
     int unfiltered_ = 0;                // Unfiltered scopes open (commandFilter skipped)
+    bool followingHost_ = false;        // setFollowingHost
     // Song preview.
     uint64_t previewId_ = 0;
     uint64_t previewTag_ = 0;           // engine tag of the preview in flight (0 = none)
@@ -352,11 +426,18 @@ private:
         switch (c) {
         case Command::PlayContext: case Command::Play: case Command::Pause: case Command::TogglePause:
         case Command::Next: case Command::Previous: case Command::Seek: case Command::JumpTo: case Command::Speed:
-        case Command::UseMatch: return true;
+        case Command::UseMatch: case Command::SwitchQueue: return true;
         default: return false;
         }
     }
-    bool filtered(Command c, const CommandArgs& a = {}) {
+    // Several queues: the active queue as it stands / replacing it with another (playing, or loaded paused).
+    QueueState captureQueue() const;
+    void installQueue(QueueState q, bool autoplay);
+    bool playingOrLoading() const;   // a switch keeps playing
+    QueueSet queues_;
+    // Not a `= {}` default argument: GCC refuses that for a nested struct with member initializers.
+    bool filtered(Command c) { return filtered(c, CommandArgs{}); }
+    bool filtered(Command c, const CommandArgs& a) {
         if (previewState_ != PreviewState::Idle && unfiltered_ == 0 && endsPreview(c)) stopPreview();
         if (!commandFilter || unfiltered_ > 0) return false;
         const auto filter = commandFilter;   // the filter may end the session (and clear itself)

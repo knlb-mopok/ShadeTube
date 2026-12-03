@@ -1,12 +1,10 @@
 #include "spotify/Accounts.h"
 
 #include "core/Log.h"
+#include "core/SafeFile.h"
+#include "core/Secret.h"
 
 #include <nlohmann/json.hpp>
-
-#include <windows.h>
-// <windows.h> must precede <wincrypt.h>
-#include <wincrypt.h>
 
 #include <algorithm>
 #include <chrono>
@@ -84,50 +82,21 @@ int64_t unixNow() {
 
 AccountStore::AccountStore(std::filesystem::path root) : root_(std::move(root)) {}
 
-// ---- DPAPI --------------------------------------------------------------------------------------------------------
+// ---- secrets at rest (core/Secret: DPAPI on Windows, the keyring on Linux) ---------------------------------------
 
 bool AccountStore::writeProtected(const std::filesystem::path& file, const std::string& secret) {
-    DATA_BLOB in{static_cast<DWORD>(secret.size()), reinterpret_cast<BYTE*>(const_cast<char*>(secret.data()))};
-    DATA_BLOB out{};
-    if (!CryptProtectData(&in, L"ShadeTube sp_dc", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
-        ST_LOG_WARN(kTag, "CryptProtectData failed: {}", GetLastError());
-        return false;
-    }
-    std::error_code ec;
-    fs::create_directories(file.parent_path(), ec);
-    fs::path tmp = file;
-    tmp += L".tmp";
-    bool ok = false;
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (f) {
-            f.write(reinterpret_cast<const char*>(out.pbData), out.cbData);
-            f.close();
-            ok = !f.fail();
-        }
-    }
-    LocalFree(out.pbData);
-    if (ok) ok = MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-    if (!ok) {
-        ST_LOG_WARN(kTag, "could not write {}", file.filename().string());
-        fs::remove(tmp, ec);
-    }
+    const auto blob = st::secret::protect(secret, L"ShadeTube sp_dc");
+    if (!blob) return false;
+    // Flushed before the rename (core/SafeFile). No .old copy: a signed-out account's cookie must not stay behind.
+    const bool ok = safefile::write(file, *blob, {.keepOld = false});
+    if (!ok) ST_LOG_WARN(kTag, "could not write {}", file.filename().string());
     return ok;
 }
 
 std::string AccountStore::readProtected(const std::filesystem::path& file) {
-    std::string enc = readAll(file);
+    const std::string enc = readAll(file);
     if (enc.empty()) return {};
-    DATA_BLOB in{static_cast<DWORD>(enc.size()), reinterpret_cast<BYTE*>(enc.data())};
-    DATA_BLOB out{};
-    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
-        ST_LOG_WARN(kTag, "CryptUnprotectData failed: {}", GetLastError());
-        return {};
-    }
-    std::string secret(reinterpret_cast<const char*>(out.pbData), out.cbData);
-    SecureZeroMemory(out.pbData, out.cbData);
-    LocalFree(out.pbData);
-    return secret;
+    return st::secret::unprotect(enc).value_or(std::string());
 }
 
 std::string AccountStore::activeCookie(const std::filesystem::path& root) {
@@ -210,7 +179,8 @@ void AccountStore::load() {
     active_.clear();
     listTrusted_ = true;
     const fs::path index = root_ / kIndex;
-    if (!present(index)) {
+    // accounts.json, else what a save left (a power cut between its two renames): see core/SafeFile.
+    if (!present(index) && !present(safefile::sibling(index, L".old")) && !present(safefile::sibling(index, L".tmp"))) {
         if (present(root_ / kCookie)) {
             migrateLegacy(unixNow());
         } else if (present(root_ / kAccountsDir)) {   // the list went missing: keep the accounts
@@ -221,15 +191,18 @@ void AccountStore::load() {
         cleanup();
         return;
     }
-    const json j = json::parse(readAll(index), nullptr, false);
-    if (!j.is_object() || !j.contains("accounts") || !j["accounts"].is_array()) {
-        std::error_code ec;
-        fs::copy_file(index, root_ / L"accounts.json.bad", fs::copy_options::overwrite_existing, ec);
-        ST_LOG_WARN(kTag, "accounts.json is damaged (kept as accounts.json.bad); rebuilding the list from the folders");
+    // A damaged list is set aside as accounts.json.corrupt (never saved over) and the previous copy (.old) loaded.
+    const auto loaded = safefile::read(index, [](const std::string& text) {
+        const json v = json::parse(text, nullptr, false);
+        return v.is_object() && v.contains("accounts") && v["accounts"].is_array();
+    });
+    if (!loaded.data) {
+        ST_LOG_WARN(kTag, "accounts.json is damaged; rebuilding the list from the folders");
         recoverFromFolders();
         save();
         return;
     }
+    const json j = json::parse(*loaded.data, nullptr, false);
     for (const auto& o : j["accounts"]) {
         if (!o.is_object()) continue;
         Account a;
@@ -254,6 +227,14 @@ void AccountStore::load() {
                 best = &a;
         active_ = best->id;
     }
+    if (loaded.from != safefile::From::Main) {
+        // An earlier copy: an account added after it still has its folder. Keep those too (and no folder goes).
+        const std::string keep = active_;
+        recoverFromFolders();
+        if (find(keep)) active_ = keep;
+        save();
+        return;
+    }
     cleanup();
 }
 
@@ -263,25 +244,9 @@ bool AccountStore::save() const {
         list.push_back({{"id", a.id}, {"user", a.user}, {"username", a.username}, {"name", a.name}, {"image", a.image},
                         {"added", a.addedAt}, {"used", a.usedAt}});
     const json j = {{"version", 1}, {"active", active_}, {"accounts", std::move(list)}};
-    const std::string data = j.dump(1, ' ', false, json::error_handler_t::replace);
-    std::error_code ec;
-    fs::create_directories(root_, ec);
-    const fs::path file = root_ / kIndex;
-    fs::path tmp = file;
-    tmp += L".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f.write(data.data(), static_cast<std::streamsize>(data.size()));
-        f.close();
-        if (f.fail()) {
-            ST_LOG_ERROR(kTag, "could not write accounts.json");
-            fs::remove(tmp, ec);
-            return false;
-        }
-    }
-    if (!MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        ST_LOG_ERROR(kTag, "could not replace accounts.json (error {})", GetLastError());
-        fs::remove(tmp, ec);
+    // core/SafeFile: flushed .tmp + rename, the previous list kept as accounts.json.old.
+    if (!safefile::write(root_ / kIndex, j.dump(1, ' ', false, json::error_handler_t::replace))) {
+        ST_LOG_ERROR(kTag, "could not save accounts.json");
         return false;
     }
     return true;

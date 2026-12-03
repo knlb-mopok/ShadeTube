@@ -60,6 +60,10 @@ public:
     // (exclusive use not allowed, held by another app) or it can't be asked.
     std::vector<uint32_t> exclusiveRates();
     const std::wstring& preferredDevice() const { return preferred_; }
+    // The endpoint the last open() used (kept after close()): its id, friendly name and whether it is headphones.
+    const std::wstring& deviceId() const { return deviceId_; }
+    const std::wstring& deviceName() const { return deviceName_; }
+    bool deviceHeadphones() const { return deviceHeadphones_; }
     bool isOpen() const { return client_ != nullptr; }
     bool running() const { return running_; }
     const Info& info() const { return info_; }
@@ -89,10 +93,17 @@ public:
 
     static bool isDeviceLost(HRESULT hr);
 
+    // Dev / test seam, a simulated outage: while it lasts, open() fails with AUDCLNT_E_DEVICE_IN_USE (as when another
+    // app holds the device exclusively) and an open stream's padding() with AUDCLNT_E_DEVICE_INVALIDATED (as when it is
+    // unplugged). Tests switch it with simulateOutage() (any thread); SHADETUBE_AUDIO_OUTAGE=<from ms>-<to ms> sets one
+    // window, counted from the first output's creation (the app's startup).
+    static void simulateOutage(bool on);
+
     // Active render endpoints with their friendly names; `defaultId` receives the default console device's id.
     // Any thread: initialises COM (MTA) for the call when needed.
     struct Endpoint {
         std::wstring id, name;
+        bool headphones = false;   // form factor headphones / headset (PKEY_AudioEndpoint_FormFactor)
     };
     static std::vector<Endpoint> endpoints(std::wstring& defaultId);
 
@@ -112,6 +123,8 @@ private:
     uint32_t sampleRate_ = 0, channels_ = 0, bufferFrames_ = 0, latencyFrames_ = 0;
     bool running_ = false;
     std::wstring preferred_;
+    std::wstring deviceId_, deviceName_;
+    bool deviceHeadphones_ = false;
     bool wantExclusive_ = false;
     Info info_;
     // ---- exclusive

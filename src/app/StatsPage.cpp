@@ -10,6 +10,7 @@
 #include "app/ListenStats.h"
 #include "app/PageWidgets.h"
 #include "app/Pages.h"
+#include "app/PrivateSession.h"
 #include "app/ScrobbleImport.h"
 #include "app/Scrobbler.h"
 #include "app/SettingsWidgets.h"
@@ -29,9 +30,16 @@
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
+#else
+#include "app/WinCompat_linux.h"
+#include "ui/FileDialog.h"
+
+#include <glib.h>   // g_get_user_special_dir
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +51,9 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #include <unordered_map>
 #include <unordered_set>
 
@@ -52,7 +63,9 @@ using gfx::accent;
 using gfx::colors;
 using ui::Button;
 using ui::ButtonKind;
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#endif
 using namespace catalog;
 namespace type = gfx::type;
 
@@ -139,9 +152,13 @@ std::wstring twoDigits(size_t n) {
 // Weekday 0 = Monday .. 6 = Sunday (ListenStats' order) in the UI language: "Pazartesi" / "Pzt".
 std::wstring dayName(int weekday) { return i18n::weekdayName((weekday + 1) % 7); }
 std::wstring dayAbbrev(int weekday) {
+#ifdef _WIN32
     wchar_t buf[32] = {};
     // LOCALE_SABBREVDAYNAME1 is Monday.
     if (GetLocaleInfoEx(i18n::localeName(), LOCALE_SABBREVDAYNAME1 + static_cast<LCTYPE>(weekday), buf, 32) > 0) return buf;
+#else
+    if (std::wstring s = i18n::dayAbbrev((weekday + 1) % 7); !s.empty()) return s;   // core/I18n: 0 = Sunday
+#endif
     return dayName(weekday).substr(0, 3);
 }
 
@@ -737,7 +754,11 @@ void startScrobbleImport(scrobbles::Service service, std::string user, std::vect
                 job->request.since);
     if (g_importThread.joinable()) g_importThread.join();
     g_importThread = std::thread([base, job, cancel] {
+#ifdef _WIN32
         SetThreadDescription(GetCurrentThread(), L"st-history-import");
+#else
+        pthread_setname_np(pthread_self(), "st-hist-import");
+#endif
         using clk = std::chrono::steady_clock;
         clk::time_point last{};
         bool lastMerging = false;
@@ -802,6 +823,25 @@ void startScrobbleImport(scrobbles::Service service, std::string user, std::vect
 // File picker (IFileOpenDialog, multi-select) owned by the main window. Modal: call it posted (outside a widget event).
 std::vector<std::filesystem::path> pickFiles(const std::wstring& title, const std::wstring& kind, const wchar_t* pattern) {
     std::vector<std::filesystem::path> files;
+#ifndef _WIN32
+    // Linux: the patterns as a list ("*.zip;*.json"); the first time it starts in Downloads.
+    ui::filedialog::Options o;
+    o.title = title;
+    o.acceptLabel = tr(L"İçe aktar");
+    ui::filedialog::Filter kindFilter{kind, {}};
+    for (std::wstring_view p = pattern; !p.empty();) {
+        const size_t semi = std::min(p.find(L';'), p.size());
+        if (semi > 0) kindFilter.patterns.emplace_back(p.substr(0, semi));
+        p.remove_prefix(std::min(semi + 1, p.size()));
+    }
+    o.filters = {std::move(kindFilter), {tr(L"Tüm dosyalar"), {L"*"}}};
+    static bool first = true;
+    if (first)
+        if (const char* downloads = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD)) o.folder = downloads;
+    files = ui::filedialog::open(ctx().window, o, true);
+    if (!files.empty()) first = false;
+    return files;
+#else
     ComPtr<IFileOpenDialog> dlg;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return files;
     FILEOPENDIALOGOPTIONS opts = 0;
@@ -828,6 +868,7 @@ std::vector<std::filesystem::path> pickFiles(const std::wstring& title, const st
         }
     }
     return files;
+#endif
 }
 
 void pickHistoryFilesPosted() {
@@ -2103,8 +2144,9 @@ void initListenStats() {
     loadArtAsync();
     // A new track: store the previous play, start the next (or continue it: re-resolve / "Yanlış eşleşme?").
     // A radio station is not recorded: hours of a station would count as one very long "song". Nor is a podcast episode.
+    // Nor anything of a private session (app/PrivateSession).
     c.trackChangedHooks.push_back([](const catalog::Track& t) {
-        if (radio::isStationId(t.id) || catalog::isPodcastId(t.id)) {
+        if (radio::isStationId(t.id) || catalog::isPodcastId(t.id) || !privsession::records(privsession::Recorder::Stats)) {
             store().stop(steadyMs());
             return;
         }
@@ -2113,6 +2155,10 @@ void initListenStats() {
     });
     // Pause / resume / seek / stop: sample right away, so a seek or a pause splits the listened time exactly.
     c.playerChangedHooks.push_back([] { sample(); });
+    // A private session started: the song playing now counts up to here (its time before), then no more.
+    privsession::onChanged([] {
+        if (privsession::active()) store().stop(steadyMs());
+    });
     // Every ~2 s: accumulate the listened time; save when something was stored, at most every 30 s. The UI thread only
     // snapshots the plays; serializing and writing the file (flushed, the previous one kept) runs on a worker.
     c.housekeepingHooks.push_back([] {

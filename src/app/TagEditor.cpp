@@ -8,6 +8,7 @@
 #include "app/DroppedFiles.h"
 #include "app/LocalLibrary.h"
 #include "app/PlaylistEditing.h"
+#include "audio/KeyNotation.h"
 #include "audio/TagWriter.h"
 #include "core/Dispatcher.h"
 #include "core/I18n.h"
@@ -17,7 +18,11 @@
 #include "ui/TextBox.h"
 #include "ui/Window.h"
 
+#ifdef _WIN32
 #include <objbase.h>
+#else
+#include "app/WinCompat_linux.h"   // the dev switch below: GetEnvironmentVariableW, _wtoi
+#endif
 
 #include <algorithm>
 #include <filesystem>
@@ -37,10 +42,14 @@ Lifetime g_life;          // reads and writes outlive the dialog
 bool g_busy = false;      // a read or a write is running
 
 struct ComScope {
+#ifdef _WIN32
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ~ComScope() {
         if (SUCCEEDED(hr)) CoUninitialize();
     }
+#else
+    ComScope() {}   // Linux: nothing to set up (the tags are read without COM)
+#endif
 };
 
 // The picture shown in the open dialog (a temporary file gfx::ImageCache can load).
@@ -88,7 +97,7 @@ struct Field {
 struct Loaded {
     std::vector<Target> targets;   // the files that were read (writable formats)
     int skipped = 0;               // files in another format, or unreadable
-    Field title, artist, album, albumArtist, genre, track, disc, year, bpm;
+    Field title, artist, album, albumArtist, genre, track, disc, year, bpm, key;
     std::optional<tags::Picture> cover;   // the first file's
     bool coverMixed = false;
     std::vector<std::string> formats;
@@ -128,6 +137,7 @@ std::shared_ptr<Loaded> load(std::vector<Target> targets) {
         out->disc.merge(number(g.disc));
         out->year.merge(number(g.year));
         out->bpm.merge(number(g.bpm));
+        out->key.merge(g.key);
         if (firstCover) {
             out->cover = g.cover;
             firstCover = false;
@@ -161,7 +171,7 @@ struct Outcome {
 };
 
 // UI thread: the written files show their new tags everywhere, without a rescan.
-void applyResults(const std::vector<Outcome>& results, std::optional<int> tempo) {
+void applyResults(const std::vector<Outcome>& results, std::optional<int> tempo, std::optional<std::string> key) {
     std::vector<local::Entry> library;
     std::vector<local::Entry> droppedFiles;
     int ok = 0, failed = 0;
@@ -173,11 +183,14 @@ void applyResults(const std::vector<Outcome>& results, std::optional<int> tempo)
             continue;
         }
         ++ok;
-        if (tempo && r.fresh) {   // the written BPM tag: the store knows it now (app/Bpm), for the file and the song
+        if (r.fresh) {   // the tempo / key store (app/Bpm): the same audio, the written BPM and key tags
             std::vector<std::string> ids{local::trackIdFor(r.fresh->path)};
             if (!r.target.track.id.empty() && r.target.track.id != ids.front()) ids.push_back(r.target.track.id);
-            bpm::noteTag(ids, r.target.track.name.empty() ? std::wstring() : rules::songKey(r.target.track), *tempo,
-                         bpm::stampOf(r.fresh->size, r.fresh->mtime));
+            const uint64_t stamp = bpm::stampOf(r.fresh->size, r.fresh->mtime);
+            bpm::noteRewrite(ids, stamp);
+            if (tempo)
+                bpm::noteTag(ids, r.target.track.name.empty() ? std::wstring() : rules::songKey(r.target.track), *tempo, stamp);
+            if (key) bpm::noteKey(ids, audio::key::parse(*key));
         }
         if (!r.fresh) continue;
         // A download keeps its catalog metadata (its Spotify / MusicBrainz name); only a local copy of the path changes.
@@ -211,6 +224,7 @@ void write(std::vector<Target> targets, tags::Edit edit) {
     g_busy = true;
     if (targets.size() > 1) toast(i18n::plural(L"{} dosyanın etiketleri kaydediliyor…", static_cast<int64_t>(targets.size())));
     const std::optional<int> tempo = edit.bpm;
+    const std::optional<std::string> key = edit.key;
     async(
         Priority::Normal, g_life.ref(),
         [targets = std::move(targets), edit = std::move(edit)] {
@@ -229,13 +243,13 @@ void write(std::vector<Target> targets, tags::Edit edit) {
             }
             return out;
         },
-        [tempo](Result<std::vector<Outcome>> r) {
+        [tempo, key](Result<std::vector<Outcome>> r) {
             g_busy = false;
             if (!r) {
                 toast(tr(L"Etiketler kaydedilemedi"), true);
                 return;
             }
-            applyResults(*r, tempo);
+            applyResults(*r, tempo, key);
         });
 }
 
@@ -258,6 +272,8 @@ public:
         addField(year_, tr(L"Yıl"), l.year);
         addField(bpm_, L"BPM", l.bpm);
         addField(genre_, tr(L"Tür"), l.genre);
+        addField(key_, tr(L"Ton"), l.key);
+        key_.box->setTooltip(tr(L"Müzikal ton: \"Am\", \"F#\" ya da Camelot \"8A\". Dosyaya \"Am\" biçiminde yazılır."));
         choose_ = add<ui::Button>(ui::ButtonKind::Secondary, tr(L"Görsel seç…"));
         choose_->onClick = [this] { pick(); };
         remove_ = add<ui::Button>(ui::ButtonKind::Ghost, tr(L"Kaldır"));
@@ -286,6 +302,7 @@ public:
         if (!previewFile_.empty()) pledit::deleteCover(previewDir(), previewFile_);
     }
 
+    bool keyBad() const { return keyBad_; }
     void setSaveButton(ui::Button* b) {
         save_ = b;
         refresh();
@@ -306,7 +323,8 @@ public:
         bad |= !numberField(disc_, e.disc, 999);
         bad |= !numberField(year_, e.year, 9999);
         bad |= !numberField(bpm_, e.bpm, 999);
-        if (bad) return std::nullopt;
+        keyBad_ = !keyField(key_, e.key);
+        if (bad || keyBad_) return std::nullopt;
         e.cover = cover_;
         if (cover_ == Cover::Set) {
             e.picture.data = jpeg_;
@@ -339,7 +357,8 @@ public:
         place(year_, x + 2 * (quarter + 16), y, quarter);
         place(bpm_, x + 3 * (quarter + 16), y, quarter);
         y += kRowH + kRowGap;
-        place(genre_, x, y, fw);
+        place(genre_, x, y, fw - quarter - 16);
+        place(key_, x + 3 * (quarter + 16), y, quarter);
         y += kRowH;
         const float cw = choose_->naturalWidth();
         choose_->setRect({0, kSide + 12, cw, 36});
@@ -442,6 +461,23 @@ private:
         return true;
     }
 
+    // The key in any spelling audio/KeyNotation reads ("Am", "A minor", "8A", "1m"), written as TKEY's "Am".
+    static bool keyField(const Box& f, std::optional<std::string>& out) {
+        const std::string v = trimmed(f.box->text());
+        if (f.mixed ? v.empty() : v == f.original) return true;
+        if (v.empty()) {
+            out = std::string();
+            return true;
+        }
+        const int k = audio::key::parse(v);
+        if (k < 0) {
+            f.box->setError(true);
+            return false;
+        }
+        out = audio::key::name(k);
+        return true;
+    }
+
     Rect coverRect() const { return {rect().x, rect().y, kSide, kSide}; }
 
     void refresh() {
@@ -486,7 +522,8 @@ private:
     }
 
     std::shared_ptr<const Loaded> loaded_;
-    Box title_, artist_, album_, albumArtist_, track_, disc_, year_, bpm_, genre_;
+    Box title_, artist_, album_, albumArtist_, track_, disc_, year_, bpm_, genre_, key_;
+    bool keyBad_ = false;
     ui::Button *choose_ = nullptr, *remove_ = nullptr, *save_ = nullptr;
     ui::Label* note_ = nullptr;
     Cover cover_ = Cover::Keep;
@@ -508,7 +545,9 @@ void showDialog(std::shared_ptr<Loaded> loaded) {
     auto save = [d, form, loaded] {
         const auto e = form->edit();
         if (!e) {
-            toast(tr(L"Parça no, disk no, yıl ve BPM yalnızca rakamlardan oluşabilir"), true);
+            toast(form->keyBad() ? tr(L"Ton anlaşılamadı: \"Am\", \"F#\" ya da \"8A\" gibi yaz")
+                                 : tr(L"Parça no, disk no, yıl ve BPM yalnızca rakamlardan oluşabilir"),
+                  true);
             return;
         }
         if (!e->empty()) write(loaded->targets, *e);

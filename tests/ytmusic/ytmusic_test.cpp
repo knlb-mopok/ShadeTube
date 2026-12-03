@@ -14,7 +14,7 @@
 
 #include <YoutubeExplode/Exceptions.hpp>
 
-#include <windows.h>
+#include "../TestEnv.h"
 
 #include <chrono>
 #include <cstdio>
@@ -340,6 +340,13 @@ static void offlinePages() {
             CHECK(t.artists.size() == 2 && t.album.id == "ytm:album:MPREb_K8qWMWVqXGi" && t.durationMs == 338000);
         }
         if (w.tracks.size() > 1) CHECK(w.tracks[1].artists.size() == 3);
+        // The explicit badge (MUSIC_EXPLICIT_BADGE): the last two songs carry it (İçerik filtreleri' "E").
+        {
+            std::vector<std::string> explicitIds;
+            for (const auto& t : w.tracks)
+                if (t.explicitContent) explicitIds.push_back(t.videoId);
+            CHECK((explicitIds == std::vector<std::string>{"5nCOjdHeYjM", "3_g2un5M350"}));
+        }
         const auto c = ytm::parseWatchContinuation(fixture("next_cont.json"));
         CHECK(c.tracks.size() == 6);
         CHECK(!c.continuation.empty());
@@ -557,11 +564,9 @@ static void live(const std::string& query) {
 }
 
 int main(int argc, char** argv) {
-    SetConsoleOutputCP(CP_UTF8);
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    if (!GetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", nullptr, 0))
-        SetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", (fs::path(exe).parent_path() / L"ytmusic-profile").c_str());
+    st::testenv::utf8Console();
+    if (!st::testenv::hasEnv("SHADETUBE_DATA_DIR"))
+        st::testenv::setEnv("SHADETUBE_DATA_DIR", st::testenv::exePath().parent_path() / L"ytmusic-profile");
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "dump" && argc > 2) {
         dump(argv[2]);

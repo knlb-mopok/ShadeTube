@@ -2,6 +2,9 @@
 // output device and WASAPI exclusive mode (with its live status). Everything applies live: the equalizer, the device
 // and exclusive mode through Player::applyAudioSettings(), normalisation and crossfade from the next track the player
 // loads or preloads.
+#include "app/HeadphoneEqSettings.h"
+#include "app/PodcastExtras.h"
+#include "app/Podcasts.h"
 #include "app/SettingsWidgets.h"
 #include "audio/AudioEngine.h"
 #include "core/Async.h"
@@ -258,13 +261,13 @@ private:
     float wheelAcc_ = 0;   // notches not yet turned into a step
 };
 
-// Crossfade length: a slider (0 = off .. 12 s) with its value.
+// Crossfade length: a slider (1 .. 12 s) with its value. Shown while a transition is on (crossfadeSec > 0).
 class CrossfadeControl : public ui::Widget {
 public:
     CrossfadeControl() {
         slider_ = add<ui::Slider>(ui::Slider::Look::Plain);
-        slider_->keyStep = 1.f / 12;
-        slider_->setValue(Settings::get().crossfadeSec / 12.f);
+        slider_->keyStep = 1.f / 11;
+        slider_->setValue((std::clamp(Settings::get().crossfadeSec, 1, 12) - 1) / 11.f);
         slider_->onScrub = [this](float v) { set(v); };
         slider_->onCommit = [this](float v) { set(v); };
         label_ = add<ui::Label>(text(Settings::get().crossfadeSec), gfx::type::monoMeta, ui::Tone::Secondary);
@@ -277,9 +280,9 @@ public:
     }
 
 private:
-    static std::wstring text(int sec) { return sec <= 0 ? tr(L"Kapalı") : i18n::format(tr(L"{} sn"), {std::to_wstring(sec)}); }
+    static std::wstring text(int sec) { return i18n::format(tr(L"{} sn"), {std::to_wstring(sec)}); }
     void set(float v) {
-        const int sec = static_cast<int>(std::lround(std::clamp(v, 0.f, 1.f) * 12));
+        const int sec = 1 + static_cast<int>(std::lround(std::clamp(v, 0.f, 1.f) * 11));
         auto& s = Settings::get();
         if (sec == s.crossfadeSec) return;
         s.crossfadeSec = sec;
@@ -289,6 +292,39 @@ private:
     ui::Slider* slider_;
     ui::Label* label_;
 };
+
+// The transition mode: off (gapless), crossfade, smart crossfade, AutoMix (Settings::crossfadeSec 0 = off,
+// Settings::transition the kind).
+int transitionMode() {
+    const auto& s = Settings::get();
+    if (s.crossfadeSec <= 0) return 0;
+    return s.transition == "crossfade" ? 1 : s.transition == "automix" ? 3 : 2;
+}
+
+std::wstring transitionText(int mode) {
+    switch (mode) {
+    case 0: return tr(L"Şarkılar boşluksuz, art arda çalar.");
+    case 1:
+        return tr(L"Şarkı bitmeden bu kadar önce sıradaki başlar ve ikisi yumuşakça karışır. Sırayla çalan bir albümün "
+                  L"şarkıları kesintisiz geçer.");
+    case 2:
+        return tr(L"Crossfade gibi; ayrıca sessizleşen bir şarkının sonu beklenmez, sıradakinin başındaki sessizlik "
+                  L"atlanır. Sırayla çalan bir albüm kesintisiz geçer.");
+    default:
+        return tr(L"DJ gibi karıştırır: iki şarkının vuruşları ve tempoları eşlenir, geçiş bir müzik cümlesinin başında "
+                  L"olur, baslar takas edilir. Ritmi uymayan şarkılarda akıllı geçiş yapılır; albümler ve podcast'ler "
+                  L"kesintisiz kalır.");
+    }
+}
+
+// The default output device's name: Windows' own default, on Linux the sound server's (PulseAudio / PipeWire).
+std::wstring defaultDeviceName() {
+#ifdef _WIN32
+    return tr(L"Windows varsayılanı");
+#else
+    return tr(L"Sistem varsayılanı");
+#endif
+}
 
 // The output device picker: the list is enumerated (on a worker) when the menu opens.
 class DevicePicker : public ui::Button {
@@ -302,7 +338,7 @@ public:
 private:
     static std::wstring currentName() {
         const auto& s = Settings::get();
-        if (s.outputDeviceId.empty()) return tr(L"Windows varsayılanı");
+        if (s.outputDeviceId.empty()) return defaultDeviceName();
         return s.outputDeviceName.empty() ? tr(L"Seçili aygıt") : toWide(s.outputDeviceName);
     }
     void open() {
@@ -319,7 +355,7 @@ private:
                       };
                   };
                   std::vector<ui::MenuItem> items;
-                  ui::MenuItem def{tr(L"Windows varsayılanı"), "volume-2", L"", choose("", "")};
+                  ui::MenuItem def{defaultDeviceName(), "volume-2", L"", choose("", "")};
                   def.checked = cur.empty();
                   items.push_back(std::move(def));
                   if (r && !r->empty()) {
@@ -338,7 +374,8 @@ private:
     Lifetime life_;
 };
 
-// "44,1 kHz" / "48 kHz" with the UI language's decimal separator.
+#ifdef _WIN32
+// "44,1 kHz" / "48 kHz" with the UI language's decimal separator (exclusive mode's status: Windows only).
 std::wstring rateText(uint32_t hz) {
     wchar_t b[32];
     if (hz % 1000 == 0) swprintf(b, 32, L"%u kHz", hz / 1000);
@@ -423,6 +460,7 @@ private:
     static inline int count_ = 0;
     static inline UINT_PTR timer_ = 0;
 };
+#endif
 
 } // namespace
 
@@ -447,12 +485,33 @@ void buildAudioRows(ui::Column* c, const std::function<void()>& rebuild) {
         };
     }
 
-    // Crossfade.
+    // Transitions: off / crossfade / smart / AutoMix, and the crossfade length while one is on.
     {
-        auto* row = c->add<SettingRow>(tr(L"Şarkılar arası geçiş"),
-                                       tr(L"Şarkı bitmeden bu kadar önce sıradaki başlar ve ikisi yumuşakça karışır. "
-                                          L"Sırayla çalan bir albümün şarkıları kesintisiz geçer."));
-        row->control<CrossfadeControl>(260.f);
+        const int mode = transitionMode();
+        auto* row = c->add<SettingRow>(tr(L"Şarkılar arası geçiş"), transitionText(mode));
+        // "AutoMix" is the feature's name in every language.
+        const std::vector<std::wstring> modes{tr(L"Kapalı"), tr(L"Crossfade"), tr(L"Akıllı"), L"AutoMix"};
+        auto* seg = row->control<Segmented>(Segmented(modes, 0).naturalWidth(), modes, mode);
+        seg->onChange = [rebuild](int i) {
+            auto& st = Settings::get();
+            static const char* kKinds[] = {nullptr, "crossfade", "smart", "automix"};
+            if (i == 0) {
+                st.crossfadeSec = 0;
+            } else {
+                st.transition = kKinds[i];
+                if (st.crossfadeSec <= 0) st.crossfadeSec = 6;
+            }
+            st.markDirty();
+            if (rebuild) rebuild();   // the description, and the length row shown or not
+        };
+        if (mode > 0) {
+            auto* len = c->add<SettingRow>(
+                tr(L"Geçiş süresi"),
+                mode == 3 ? tr(L"AutoMix'in uzunluğu müziğe göre seçilir (4-16 ölçü); uygun bir geçiş bulunamazsa akıllı "
+                               L"geçiş bu kadar sürer.")
+                          : tr(L"Şarkı bitmeden bu kadar önce sıradaki başlar."));
+            len->control<CrossfadeControl>(260.f);
+        }
     }
 
     // Equalizer.
@@ -503,13 +562,20 @@ void buildAudioRows(ui::Column* c, const std::function<void()>& rebuild) {
 
     // Output device.
     {
+#ifdef _WIN32
         auto* row = c->add<SettingRow>(tr(L"Çıkış aygıtı"),
                                        tr(L"Sesin çalınacağı aygıt. Seçtiğin aygıt çıkarılırsa Windows varsayılanına "
                                           L"geçilir ve geri takılınca ona dönülür."));
+#else
+        auto* row = c->add<SettingRow>(tr(L"Çıkış aygıtı"),
+                                       tr(L"Sesin çalınacağı aygıt. Seçtiğin aygıt çıkarılırsa sistemin varsayılan "
+                                          L"aygıtına geçilir ve geri takılınca ona dönülür."));
+#endif
         row->control<DevicePicker>(240.f, rebuild);
     }
 
-    // WASAPI exclusive mode.
+#ifdef _WIN32
+    // WASAPI exclusive mode (Windows only: on Linux the output is always shared, through PulseAudio / PipeWire / ALSA).
     settingsToggle(c, tr(L"Özel mod (WASAPI)"),
                    tr(L"Çıkış aygıtını yalnızca ShadeTube kullanır: şarkılar Windows'un ses karıştırıcısına uğramadan "
                       L"kendi örnekleme hızlarında çalar. Bu sırada diğer uygulamaların sesi duyulmaz; duraklatınca aygıt "
@@ -521,6 +587,28 @@ void buildAudioRows(ui::Column* c, const std::function<void()>& rebuild) {
                        applyAudio();
                    });
     c->add<ExclusiveStatus>();
+#endif
+
+    // Headphone correction per output device (app/HeadphoneEqSettings).
+    buildHeadphoneEqRows(c, rebuild);
+
+    // Podcasts' speech processing (app/PodcastExtras); a show's page can set its own.
+    settingsSubheading(c, tr(L"Podcastler"));
+    std::wstring trimDesc = tr(L"Bölümlerdeki uzun sessizlikler çalarken kısaltılır; konuşmanın hızı değişmez. Bir "
+                               L"programın sayfasından yalnızca o program için açılıp kapatılabilir.");
+    if (const int64_t saved = podcast::store().totalSavedMs(); saved >= 1000)
+        trimDesc += L" " + i18n::format(tr(L"Şimdiye kadar {} kazandırdı."), {podcast::formatSavedTime(saved)});
+    settingsToggle(c, tr(L"Sessizliği kısalt"), trimDesc, s.podcastTrimSilence, [](bool v) {
+        Settings::get().podcastTrimSilence = v;
+        podcast::applySpeechSettings();
+    });
+    settingsToggle(c, tr(L"Ses netleştirme"),
+                   tr(L"Konuşmayı öne çıkarır: uğultuyu keser, sesleri netleştirir, alçak ve yüksek sesle konuşanlar "
+                      L"arasındaki farkı azaltır. Yalnızca podcast bölümlerine uygulanır."),
+                   s.podcastVoiceBoost, [](bool v) {
+                       Settings::get().podcastVoiceBoost = v;
+                       podcast::applySpeechSettings();
+                   });
 }
 
 } // namespace st::app

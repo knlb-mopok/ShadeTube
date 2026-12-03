@@ -3,11 +3,16 @@
 
 #include "core/Log.h"
 #include "core/Paths.h"
+#include "core/SafeFile.h"
 #include "core/Utf.h"
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <glib.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -78,6 +83,7 @@ void civil(int64_t day, int& year, int& month, int& dayOfMonth) {
 
 namespace {
 
+#ifdef _WIN32
 // Offset (seconds) of the zone at a UTC instant, through Windows' dynamic time zone data (historic DST rules).
 int64_t zoneOffset(const DYNAMIC_TIME_ZONE_INFORMATION& zone, int64_t unixUtc) {
     const int64_t ft = (unixUtc + 11'644'473'600LL) * 10'000'000LL;   // FILETIME: 100 ns since 1601
@@ -89,20 +95,30 @@ int64_t zoneOffset(const DYNAMIC_TIME_ZONE_INFORMATION& zone, int64_t unixUtc) {
     const int64_t l = static_cast<int64_t>((static_cast<uint64_t>(lf.dwHighDateTime) << 32) | lf.dwLowDateTime);
     return l / 10'000'000LL - 11'644'473'600LL - unixUtc;
 }
+#else
+// Offset (seconds) of the zone at a UTC instant, through the system's tz database (historic DST rules).
+int64_t zoneOffset(GTimeZone* zone, int64_t unixUtc) {
+    const int interval = g_time_zone_find_interval(zone, G_TIME_TYPE_UNIVERSAL, unixUtc);
+    return interval < 0 ? 0 : g_time_zone_get_offset(zone, interval);
+}
+
+std::shared_ptr<GTimeZone> zoneRef(GTimeZone* tz) { return std::shared_ptr<GTimeZone>(tz, g_time_zone_unref); }
+#endif
 
 // Caches the offset per UTC day: both ends of a day agree on all but the (at most two) transition days a year, which
 // are resolved per hour. Plays arrive in time order, so the last day answers most lookups without hashing.
-LocalClock makeClock(DYNAMIC_TIME_ZONE_INFORMATION zone) {
+// `offsetAt(unixUtc)`: the zone's offset in seconds at that instant.
+template <class OffsetAt>
+LocalClock makeClock(OffsetAt offsetAt) {
     struct Cache {
-        DYNAMIC_TIME_ZONE_INFORMATION zone;
+        OffsetAt offsetAt;
         std::unordered_map<int64_t, int64_t> uniform;          // UTC day -> offset (the same all day)
         std::unordered_map<int64_t, int64_t> hourly;           // UTC hour -> offset (transition days)
         int64_t lastDay = std::numeric_limits<int64_t>::min();
         int64_t lastOffset = 0;
         bool lastUniform = false;
     };
-    auto cache = std::make_shared<Cache>();
-    cache->zone = zone;
+    auto cache = std::shared_ptr<Cache>(new Cache{std::move(offsetAt)});
     return [cache](int64_t utc) -> int64_t {
         Cache& c = *cache;
         const int64_t day = listen::dayNumber(utc);
@@ -114,7 +130,7 @@ LocalClock makeClock(DYNAMIC_TIME_ZONE_INFORMATION zone) {
                 c.lastUniform = true;
                 return utc + c.lastOffset;
             }
-            const int64_t a = zoneOffset(c.zone, day * 86400), b = zoneOffset(c.zone, day * 86400 + 86399);
+            const int64_t a = c.offsetAt(day * 86400), b = c.offsetAt(day * 86400 + 86399);
             c.lastUniform = a == b;
             c.lastOffset = a;
             if (c.lastUniform) {
@@ -124,25 +140,59 @@ LocalClock makeClock(DYNAMIC_TIME_ZONE_INFORMATION zone) {
         }
         const int64_t hour = utc >= 0 ? utc / 3600 : -((-utc + 3599) / 3600);
         auto [it, added] = c.hourly.try_emplace(hour, 0);
-        if (added) it->second = zoneOffset(c.zone, utc);
+        if (added) it->second = c.offsetAt(utc);
         return utc + it->second;
     };
 }
 
 } // namespace
 
+#ifdef _WIN32
 LocalClock systemLocalClock() {
     DYNAMIC_TIME_ZONE_INFORMATION zone{};
     GetDynamicTimeZoneInformation(&zone);
-    return makeClock(zone);
+    return makeClock([zone](int64_t utc) { return zoneOffset(zone, utc); });
 }
 
 LocalClock timeZoneClock(const std::wstring& windowsZoneName) {
     DYNAMIC_TIME_ZONE_INFORMATION zone{};
     for (DWORD i = 0; EnumDynamicTimeZoneInformation(i, &zone) == ERROR_SUCCESS; ++i)
-        if (windowsZoneName == zone.TimeZoneKeyName) return makeClock(zone);
+        if (windowsZoneName == zone.TimeZoneKeyName) return makeClock([zone](int64_t utc) { return zoneOffset(zone, utc); });
     return systemLocalClock();
 }
+#else
+LocalClock systemLocalClock() {
+    auto zone = zoneRef(g_time_zone_new_local());
+    return makeClock([zone](int64_t utc) { return zoneOffset(zone.get(), utc); });
+}
+
+// Linux: a Windows zone name (what the tests use) through its tz database name, or a tz name itself ("Europe/Berlin").
+LocalClock timeZoneClock(const std::wstring& windowsZoneName) {
+    static constexpr std::pair<const wchar_t*, const char*> kNames[] = {
+        {L"UTC", "UTC"},
+        {L"W. Europe Standard Time", "Europe/Berlin"},
+        {L"Turkey Standard Time", "Europe/Istanbul"},
+        {L"GMT Standard Time", "Europe/London"},
+        {L"Romance Standard Time", "Europe/Paris"},
+        {L"Russian Standard Time", "Europe/Moscow"},
+        {L"FLE Standard Time", "Europe/Kiev"},
+        {L"Eastern Standard Time", "America/New_York"},
+        {L"Central Standard Time", "America/Chicago"},
+        {L"Pacific Standard Time", "America/Los_Angeles"},
+        {L"E. South America Standard Time", "America/Sao_Paulo"},
+        {L"Tokyo Standard Time", "Asia/Tokyo"},
+        {L"Korea Standard Time", "Asia/Seoul"},
+        {L"SE Asia Standard Time", "Asia/Jakarta"},
+    };
+    std::string id = toUtf8(windowsZoneName);
+    for (const auto& [win, tz] : kNames)
+        if (windowsZoneName == win) id = tz;
+    GTimeZone* tz = g_time_zone_new_identifier(id.c_str());
+    if (!tz) return systemLocalClock();
+    auto zone = zoneRef(tz);
+    return makeClock([zone](int64_t utc) { return zoneOffset(zone.get(), utc); });
+}
+#endif
 
 namespace {
 
@@ -836,10 +886,6 @@ void ListenStats::adopt(Snapshot snapshot) {
 
 namespace {
 
-std::atomic<uint64_t> g_generation{0};
-std::mutex g_writeMutex;                                      // one writer per process at a time (worker or exit)
-std::unordered_map<std::wstring, uint64_t> g_writtenGeneration;   // per file, under g_writeMutex
-
 // The job's text. Its tracks are job.tracks, or - a worker's job over its own snapshot, which needs no copy of them -
 // `order` picked from `all`.
 std::string serialize(const ListenStats::SaveJob& job, const std::vector<Track>* all = nullptr,
@@ -928,25 +974,13 @@ std::vector<uint32_t> usedTrackOrder(size_t all, std::vector<Play>& plays) {
     return order;
 }
 
-// Writes `text` to `tmp` and flushes it to the disk. False (and no .tmp left behind) on any failure.
-bool writeFlushed(const std::filesystem::path& tmp, const std::string& text) {
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    bool ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size();
-    ok = ok && FlushFileBuffers(h);
-    ok = CloseHandle(h) && ok;
-    if (!ok) DeleteFileW(tmp.c_str());
-    return ok;
-}
-
 } // namespace
 
 ListenStats::SaveJob ListenStats::makeSaveJob(bool includeCurrent) {
     SaveJob job;
     if (!loaded_ || readOnly_) return job;   // empty file = nothing to write
     job.file = file_;
-    job.generation = ++g_generation;
+    job.generation = safefile::ticket();
     job.rotate = !mainBroken_;
     // The newest kMaxPlays plays of this PC, the current one (so far) included; only the tracks they use, renumbered.
     const bool withCurrent = includeCurrent && currentCounts();
@@ -973,7 +1007,7 @@ std::vector<ListenStats::SaveJob> ListenStats::makeImportedSaveJobs() {
         SaveJob job;
         job.source = static_cast<ImportSource>(k);
         job.file = importedFileFor(file_, job.source);
-        job.generation = ++g_generation;
+        job.generation = safefile::ticket();
         job.rotate = !importedBroken_[k];
         job.imported = true;
         job.cursors = cursors_[k];
@@ -1027,30 +1061,11 @@ bool ListenStats::write(const SaveJob& job) {
 
 namespace {
 
-// write() once the text is made: flushed .tmp, the previous file kept as .old, renamed in place.
+// write() once the text is made: the shared durable writer (core/SafeFile: flushed .tmp, the previous file kept as
+// .old unless it is broken - readFile kept that one as .bak - renamed in place; an older job never overwrites a newer).
 bool writeText(const ListenStats::SaveJob& job, const std::string& text) {
     try {
-        std::lock_guard lock(g_writeMutex);
-        uint64_t& last = g_writtenGeneration[job.file.wstring()];
-        if (job.generation < last) return true;   // a newer save already landed
-        const auto tmp = sibling(job.file, L".tmp");
-        const std::string name = job.file.filename().string();
-        if (!writeFlushed(tmp, text)) {
-            ST_LOG_ERROR(kTag, "failed to write {}.tmp (error {})", name, GetLastError());
-            return false;
-        }
-        // Keep the previous generation (readFile falls back to it), then move the new file in. Write-through: both
-        // renames are on the disk before we return. A failed rotation only costs the fallback copy.
-        if (job.rotate && GetFileAttributesW(job.file.c_str()) != INVALID_FILE_ATTRIBUTES &&
-            !MoveFileExW(job.file.c_str(), sibling(job.file, L".old").c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            ST_LOG_WARN(kTag, "could not keep {}.old (error {})", name, GetLastError());
-        if (!MoveFileExW(tmp.c_str(), job.file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            ST_LOG_ERROR(kTag, "failed to replace {} (error {})", name, GetLastError());
-            DeleteFileW(tmp.c_str());
-            return false;
-        }
-        last = job.generation;
-        return true;
+        return safefile::write(job.file, text, {.keepOld = job.rotate, .ticket = job.generation});
     } catch (const std::exception& e) {
         ST_LOG_ERROR(kTag, "save: {}", e.what());
         return false;
@@ -1605,7 +1620,7 @@ ListenStats::ImportResult ListenStats::buildImport(const ImportBase& base, Impor
 
         SaveJob job;
         job.file = base.importedFile;
-        job.generation = ++g_generation;
+        job.generation = safefile::ticket();
         job.rotate = !s.importedFiles[src].corrupt;
         job.imported = true;
         job.source = base.source;
