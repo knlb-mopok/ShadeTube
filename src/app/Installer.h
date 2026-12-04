@@ -30,6 +30,7 @@ struct Locations {
 };
 Locations locations();
 void validateMyWaveTarget(const std::filesystem::path& dir);
+bool isRegisteredMyWaveTarget(const std::filesystem::path& exe) noexcept;
 
 // SHADETUBE_SETUP_SANDBOX=<folder>: every location the installer, the setup and an app started from them touch is
 // redirected into that folder or under HKCU\Software\ShadeTubeSandbox\<id> (id: a hash of the folder), by setting the

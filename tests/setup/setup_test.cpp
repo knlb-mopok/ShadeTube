@@ -445,6 +445,8 @@ void testEngine() {
         CHECK(readAll(foreignExe) == "foreign executable");
     }
 
+    CHECK(!ins::isRegisteredMyWaveTarget(fs::path(ST_APP_EXE)));
+
     section("engine: fresh install");
     Existing e = detect();
     CHECK(!e.installed && e.running.empty());
@@ -484,6 +486,45 @@ void testEngine() {
     e = detect();
     CHECK(e.installed && !e.exeMissing && e.version == info.version && e.startMenu && e.desktop && e.autostart);
     CHECK(actionFor(e, info.version) == Action::Repair);
+
+    section("MyWave: update target authorization");
+    {
+        CHECK(ins::isRegisteredMyWaveTarget(r.exe));
+        CHECK(!ins::isRegisteredMyWaveTarget(fs::path(ST_APP_EXE)));
+        CHECK(!ins::isRegisteredMyWaveTarget(fs::path{}));
+        CHECK(!ins::isRegisteredMyWaveTarget(fs::path(L"ShadeTube.exe")));
+
+        const fs::path portable = root() / "sandbox" / "portable" / "ShadeTube.exe";
+        fs::create_directories(portable.parent_path());
+        fs::copy_file(r.exe, portable);
+        CHECK(!ins::isRegisteredMyWaveTarget(portable));
+
+        const fs::path alias = root() / "sandbox" / "hardlink.exe";
+        std::error_code linkError;
+        fs::create_hard_link(r.exe, alias, linkError);
+        CHECK(!linkError);
+
+        if (!linkError) {
+            CHECK(!ins::isRegisteredMyWaveTarget(alias));
+            CHECK(!ins::isRegisteredMyWaveTarget(r.exe));
+            fs::remove(alias);
+            CHECK(ins::isRegisteredMyWaveTarget(r.exe));
+        }
+
+        const fs::path backup = r.exe.parent_path() / "authorization-test.bak";
+        fs::rename(r.exe, backup);
+
+        CHECK(!ins::isRegisteredMyWaveTarget(r.exe));
+
+        writeAll(r.exe, "foreign executable");
+        CHECK(!ins::isRegisteredMyWaveTarget(r.exe));
+        CHECK(readAll(r.exe) == "foreign executable");
+
+        fs::remove(r.exe);
+        fs::rename(backup, r.exe);
+        CHECK(ins::isRegisteredMyWaveTarget(r.exe));
+        CHECK(readAll(r.exe) == readAll(ST_APP_EXE));
+    }
 
     section("engine: repair with other options");
     p.action = Action::Repair;

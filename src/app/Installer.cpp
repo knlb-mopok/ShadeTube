@@ -683,6 +683,52 @@ void validateMyWaveTarget(const fs::path& dir) {
         fail(L"MyWave: refusing to overwrite a non-MyWave executable.");
 }
 
+bool isRegisteredMyWaveTarget(const fs::path& exe) noexcept {
+    try {
+        if (exe.empty() || !exe.is_absolute()) return false;
+
+        const Registration r = readRegistration();
+
+        if (!r.exists || r.displayName != L"ShadeTube MyWave" ||
+            r.installLocation.empty())
+            return false;
+
+        const fs::path registered = fs::path(r.installLocation) / L"ShadeTube.exe";
+
+        if (!registered.is_absolute() ||
+            !iequals(exe.lexically_normal().wstring(),
+                     registered.lexically_normal().wstring()))
+            return false;
+
+        std::error_code ec;
+
+        if (!fs::is_regular_file(exe, ec) || ec)
+            return false;
+
+        for (auto p = exe; !p.empty(); p = p.parent_path()) {
+            const DWORD attrs = GetFileAttributesW(p.c_str());
+
+            if (attrs == INVALID_FILE_ATTRIBUTES ||
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+                return false;
+
+            if (p == p.parent_path()) break;
+        }
+
+        if (fs::hard_link_count(exe, ec) != 1 || ec)
+            return false;
+
+        validateMyWaveTarget(exe.parent_path());
+
+        const std::string version = updater::fileMyWaveVersion(exe);
+        updater::verifyMyWaveExe(exe, version);
+
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void install(const fs::path& sourceExe, const InstallOptions& options) {
     const Locations loc = locations();
     const fs::path dir = options.dir.empty() ? loc.dir : options.dir;

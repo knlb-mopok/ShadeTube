@@ -3,6 +3,9 @@
 // Linux: the release check and the version only (a package manager, Flathub or a new AppImage updates the app);
 // verifyExe / swapExe / downloadAndInstall throw and cleanupAfterUpdate has nothing to do.
 #include "app/Updater.h"
+#ifdef _WIN32
+#include "app/Installer.h"
+#endif
 
 #include "core/Http.h"
 #include "core/I18n.h"
@@ -860,6 +863,8 @@ void downloadAndInstall(const Release& release, const fs::path& target, const Pr
         myWaveReleaseVersion(release.tag) != release.version || release.version.empty() ||
         compareVersions(release.version, running) <= 0)
         fail("MyWave: invalid update target or version.");
+    if (!installer::isRegisteredMyWaveTarget(target))
+        fail("MyWave: update target is not a registered MyWave installation.");
 #endif
     const Asset* asset = pickAsset(release);
     if (!asset) fail(tr(L"Bu sürümde Windows paketi yok."));
@@ -917,6 +922,11 @@ void downloadAndInstall(const Release& release, const fs::path& target, const Pr
         verifyMyWaveExe(fresh, release.version);
 #endif
         if (cancel.isCancellationRequested()) throw Cancelled();
+#ifndef ST_UPDATER_PROTOCOL_TEST
+        if (!installer::isRegisteredMyWaveTarget(target) ||
+            fileMyWaveVersion(target) != running)
+            fail("MyWave: update target changed or is no longer authorized.");
+#endif
         swapExe(target, fresh);
     } catch (...) {
         removeTemp();
