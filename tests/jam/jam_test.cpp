@@ -398,7 +398,7 @@ static void testInvite() {
     CHECK(link.rfind("shadetube://jam/", 0) == 0);
     CHECK(link.size() < 130);
     CHECK(link.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_:/") == std::string::npos);
-    CHECK(parseInvite(link) == inv);
+    CHECK(parseInvite(link) == inv); CHECK(parseInvite("shadetube-mywave://jam/" + link.substr(kInvitePrefix.size())) == inv);
     CHECK(parseInvite(link + "/") == inv);                       // browsers append a slash
     CHECK(parseInvite("  \"" + link + "\"\r\n") == inv);
     CHECK(parseInvite("<" + link + ">") == inv);
@@ -971,7 +971,7 @@ static void testBlendInvite() {
     const Invite inv = newInvite("wss://test.mosquitto.org:8081/mqtt");
     const std::string link = formatBlendInvite(inv);
     CHECK(link.rfind("shadetube://blend/", 0) == 0 && link.size() < 140);
-    CHECK(parseBlendInvite(link) == inv);
+    CHECK(parseBlendInvite(link) == inv); CHECK(parseBlendInvite("shadetube-mywave://blend/" + link.substr(kBlendPrefix.size())) == inv);
     CHECK(parseBlendInvite(" <" + link + "> ") == inv && parseBlendInvite(link + "/") == inv);
     // Neither kind opens as the other.
     CHECK(!parseInvite(link) && !parseBlendInvite(formatInvite(inv)));

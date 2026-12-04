@@ -196,7 +196,7 @@ static void testJamInvites() {
     std::printf("shadetube invites\n");
     const std::string token = "AQDksWkBc3RhcnQtdGhlLXBhcnR5LW5vdy1wbGVhc2UtYW5kLXRoYW5rcy1tYW55LXRpbWVzYnJva2VyLmVtcXguaW86ODA4NC9tcXR0";
     const std::string link = "shadetube://jam/" + token;
-    expect(link.c_str(), Kind::JamInvite, link.c_str());
+    expect(link.c_str(), Kind::JamInvite, link.c_str()); CHECK(links::parse(std::string_view("shadetube-mywave://jam/" + token)).kind == Kind::JamInvite);
     const auto l = links::parse(std::string_view(link + "/"));   // browsers add a slash
     CHECK(l.kind == Kind::JamInvite && l.service == Service::ShadeTube);
     CHECK(links::parse(std::string_view("  <" + link + ">  ")).kind == Kind::JamInvite);
@@ -209,7 +209,7 @@ static void testJamInvites() {
     CHECK(links::parse(std::string_view("join " + link)).kind == Kind::None);   // text around it: searched
     // Blend invites: the same token shape under their own prefix.
     const std::string blend = "shadetube://blend/" + token;
-    expect(blend.c_str(), Kind::BlendInvite, blend.c_str());
+    expect(blend.c_str(), Kind::BlendInvite, blend.c_str()); CHECK(links::parse(std::string_view("shadetube-mywave://blend/" + token)).kind == Kind::BlendInvite);
     CHECK(links::parse(std::string_view(blend + "/")).kind == Kind::BlendInvite);
     CHECK(links::parse(std::string_view("SHADETUBE://BLEND/" + token)).kind == Kind::BlendInvite);
     CHECK(links::parse(std::string_view("\"" + blend + "\"")).service == Service::ShadeTube);

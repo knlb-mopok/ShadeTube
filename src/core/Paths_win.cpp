@@ -28,7 +28,7 @@ const fs::path& appData() {
         wchar_t buf[MAX_PATH];
         const DWORD n = GetEnvironmentVariableW(L"SHADETUBE_DATA_DIR", buf, MAX_PATH);
         if (n > 0 && n < MAX_PATH) return ensure(fs::path(buf));
-        return ensure(knownFolder(FOLDERID_LocalAppData) / L"ShadeTube");
+        return ensure(knownFolder(FOLDERID_LocalAppData) / L"ShadeTube-MyWave");
     }();
     return dir;
 }
@@ -36,7 +36,7 @@ const fs::path& appData() {
 fs::path logDir() { return ensure(appData() / L"logs"); }
 fs::path cacheDir() { return ensure(appData() / L"cache"); }
 fs::path imageCacheDir() { return ensure(cacheDir() / L"images"); }
-fs::path downloadsDir() { return ensure(knownFolder(FOLDERID_Music) / L"ShadeTube"); }
+fs::path downloadsDir() { return ensure(knownFolder(FOLDERID_Music) / L"ShadeTube-MyWave"); }
 fs::path settingsFile() { return appData() / L"settings.json"; }
 fs::path runtimeDir() { return appData(); }
 

@@ -493,10 +493,10 @@ void testIdentity(const Sandbox& sb) {
     check(ws::writeIfChanged(png, bytes) && !ws::writeIfChanged(png, bytes) && readFile(png) == bytes,
           "icon PNG written once, then left alone");
     check(ins::registerAppIdentity(png), "registerAppIdentity writes the key");
-    check(regValue(ins::appIdKey(), L"DisplayName") == L"ShadeTube" && regValue(ins::appIdKey(), L"IconUri") == png.wstring(),
+    check(regValue(ins::appIdKey(), L"DisplayName") == L"ShadeTube MyWave" && regValue(ins::appIdKey(), L"IconUri") == png.wstring(),
           "DisplayName = ShadeTube, IconUri = the PNG");
     const auto read = ins::readAppIdentity();
-    check(read.exists && read.displayName == L"ShadeTube" && read.iconUri == png.wstring(), "readAppIdentity");
+    check(read.exists && read.displayName == L"ShadeTube MyWave" && read.iconUri == png.wstring(), "readAppIdentity");
     check(!ins::registerAppIdentity(png), "unchanged values are not rewritten");
     const fs::path other = ins::shellDir() / L"Other.png";
     check(ins::registerAppIdentity(other) && regValue(ins::appIdKey(), L"IconUri") == other.wstring(), "a new icon path is written");
@@ -601,7 +601,7 @@ void testStartMenu(const Sandbox& sb) {
         }
         if (name.empty()) Sleep(100);
     }
-    check(name == L"ShadeTube", std::format("Apps folder resolves the AUMID to \"{}\"", u8(name)));
+    check(name == L"ShadeTube-MyWave", std::format("Apps folder resolves the AUMID to \"{}\"", u8(name)));
     std::error_code ec;
     fs::remove_all(folder, ec);
     SHChangeNotify(SHCNE_RMDIR, SHCNF_PATHW | SHCNF_FLUSH, folder.c_str(), nullptr);

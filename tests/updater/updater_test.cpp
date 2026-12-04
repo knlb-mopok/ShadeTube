@@ -564,8 +564,8 @@ void testInstaller(const fs::path& root, const fs::path& appExe) {
     SetEnvironmentVariableW(L"SHADETUBE_UNINSTALL_KEY", L"HKEY_CURRENT_USER\\Software\\ShadeTubeTest\\Uninstall\\ShadeTube\\");
     const ins::Locations loc = ins::locations();
     const bool safe = loc.uninstallKey == L"Software\\ShadeTubeTest\\Uninstall\\ShadeTube" && loc.dir == installDir &&
-                      loc.shortcut == links / L"ShadeTube.lnk" && loc.exe == installDir / L"ShadeTube.exe" &&
-                      loc.desktopShortcut == root / "Desktop" / L"ShadeTube.lnk";
+                      loc.shortcut == links / L"ShadeTube-MyWave.lnk" && loc.exe == installDir / L"ShadeTube.exe" &&
+                      loc.desktopShortcut == root / "Desktop" / L"ShadeTube-MyWave.lnk";
     CHECK(safe);
     if (!safe) {
         std::printf("  skip  installer tests: the overrides did not apply, refusing to touch real locations\n");
@@ -593,7 +593,7 @@ void testInstaller(const fs::path& root, const fs::path& appExe) {
     const ins::Registration r = ins::readRegistration();
     const std::wstring quoted = L"\"" + loc.exe.wstring() + L"\"";
     CHECK(r.exists);
-    CHECK(r.displayName == L"ShadeTube");
+    CHECK(r.displayName == L"ShadeTube MyWave");
     CHECK(r.displayVersion == st::toWide(up::normalizeVersion(up::fileProductVersion(app))));
     std::printf("        DisplayVersion = %s\n", st::toUtf8(r.displayVersion).c_str());
     CHECK(r.publisher == L"ShadeTube");
@@ -669,7 +669,7 @@ void testInstaller(const fs::path& root, const fs::path& appExe) {
                     DWORD pid = 0;
                     GetWindowThreadProcessId(w, &pid);
                     wchar_t cls[64];
-                    if (pid == st.pid && GetClassNameW(w, cls, 64) && wcscmp(cls, L"ShadeTube.Window") == 0) st.found = true;
+                    if (pid == st.pid && GetClassNameW(w, cls, 64) && wcscmp(cls, L"ShadeTube.MyWave.Window") == 0) st.found = true;
                     return !st.found;
                 },
                 reinterpret_cast<LPARAM>(&s));
@@ -912,7 +912,7 @@ int wmain(int argc, wchar_t** argv) {
         testSwap(root, appExe);
         testDeferredDelete(root);
         testRelaunch(root);
-        testInstaller(root, appExe);
+        testInstaller(root, fs::path(ST_APP_EXE));
     }
 
     fs::remove_all(root, ec);

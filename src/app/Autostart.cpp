@@ -12,7 +12,7 @@ namespace st::app::autostart {
 
 namespace {
 
-constexpr wchar_t kValueName[] = L"ShadeTube";
+constexpr wchar_t kValueName[] = L"ShadeTube-MyWave";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kApprovedKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 

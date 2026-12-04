@@ -127,10 +127,10 @@ std::optional<Invite> parseWith(std::string_view text, std::string_view prefix);
 
 std::string formatInvite(const Invite& invite) { return formatWith(invite, kInvitePrefix); }
 std::string formatBlendInvite(const Invite& invite) { return formatWith(invite, kBlendPrefix); }
-bool looksLikeInvite(std::string_view text) { return startsWithNoCase(unwrap(text), kInvitePrefix); }
-bool looksLikeBlendInvite(std::string_view text) { return startsWithNoCase(unwrap(text), kBlendPrefix); }
-std::optional<Invite> parseInvite(std::string_view text) { return parseWith(text, kInvitePrefix); }
-std::optional<Invite> parseBlendInvite(std::string_view text) { return parseWith(text, kBlendPrefix); }
+bool looksLikeInvite(std::string_view text) { return startsWithNoCase(unwrap(text), kInvitePrefix) || startsWithNoCase(unwrap(text), "shadetube-mywave://jam/"); }
+bool looksLikeBlendInvite(std::string_view text) { return startsWithNoCase(unwrap(text), kBlendPrefix) || startsWithNoCase(unwrap(text), "shadetube-mywave://blend/"); }
+std::optional<Invite> parseInvite(std::string_view text) { return looksLikeInvite(text) && startsWithNoCase(unwrap(text), "shadetube-mywave://jam/") ? parseWith(text, "shadetube-mywave://jam/") : parseWith(text, kInvitePrefix); }
+std::optional<Invite> parseBlendInvite(std::string_view text) { return looksLikeBlendInvite(text) && startsWithNoCase(unwrap(text), "shadetube-mywave://blend/") ? parseWith(text, "shadetube-mywave://blend/") : parseWith(text, kBlendPrefix); }
 
 namespace {
 
@@ -195,7 +195,7 @@ bool protocolKeyOverridden() { return !wenv(L"SHADETUBE_PROTOCOL_KEY").empty(); 
 
 std::wstring protocolKeyPath() {
     std::wstring k = wenv(L"SHADETUBE_PROTOCOL_KEY");
-    if (k.empty()) return L"Software\\Classes\\shadetube";
+    if (k.empty()) return L"Software\\Classes\\shadetube-mywave";
     // Always HKCU: a hive prefix is stripped; a malformed override never falls back to the real key.
     if (const auto slash = k.find(L'\\'); slash != std::wstring::npos && k.rfind(L"HK", 0) == 0) k.erase(0, slash + 1);
     while (!k.empty() && k.back() == L'\\') k.pop_back();
@@ -212,7 +212,7 @@ bool registerUrlProtocol(const std::filesystem::path& exe, const std::wstring& k
     const std::wstring command = protocolCommand(exe);
     const std::wstring icon = L"\"" + exe.wstring() + L"\",0";
     if (registeredCommand(keyPath) == command && regString(HKEY_CURRENT_USER, keyPath, L"URL Protocol").empty() &&
-        regString(HKEY_CURRENT_USER, keyPath, nullptr) == L"URL:ShadeTube Protocol" &&
+        regString(HKEY_CURRENT_USER, keyPath, nullptr) == L"URL:ShadeTube MyWave Protocol" &&
         regString(HKEY_CURRENT_USER, keyPath + L"\\DefaultIcon", nullptr) == icon) {
         // "URL Protocol" must exist (empty value): RegGetValue of an empty REG_SZ gives "", like a missing one.
         HKEY k = nullptr;
@@ -223,7 +223,7 @@ bool registerUrlProtocol(const std::filesystem::path& exe, const std::wstring& k
         }
         if (has) return false;
     }
-    bool ok = regSet(keyPath, nullptr, L"URL:ShadeTube Protocol");
+    bool ok = regSet(keyPath, nullptr, L"URL:ShadeTube MyWave Protocol");
     ok = regSet(keyPath, L"URL Protocol", L"") && ok;
     ok = regSet(keyPath + L"\\DefaultIcon", nullptr, icon) && ok;
     ok = regSet(keyPath + L"\\shell\\open\\command", nullptr, command) && ok;

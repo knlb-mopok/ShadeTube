@@ -181,7 +181,7 @@ void setWindowIdentity(HWND hwnd) {
     // Pinning this window's button relaunches the exe with the app's name and icon (resource 1).
     hr = setString(store.Get(), PKEY_AppUserModel_ID, installer::appUserModelId());
     if (SUCCEEDED(hr)) hr = setString(store.Get(), PKEY_AppUserModel_RelaunchCommand, L"\"" + exe + L"\"");
-    if (SUCCEEDED(hr)) hr = setString(store.Get(), PKEY_AppUserModel_RelaunchDisplayNameResource, L"ShadeTube");
+    if (SUCCEEDED(hr)) hr = setString(store.Get(), PKEY_AppUserModel_RelaunchDisplayNameResource, L"ShadeTube MyWave");
     if (SUCCEEDED(hr)) hr = setString(store.Get(), PKEY_AppUserModel_RelaunchIconResource, exe + L",-1");
     if (FAILED(hr)) ST_LOG_WARN(kTag, "window identity not set ({})", hex(hr));
 }

@@ -29,6 +29,7 @@ struct Locations {
     std::wstring uninstallKey;        // under HKEY_CURRENT_USER
 };
 Locations locations();
+void validateMyWaveTarget(const std::filesystem::path& dir);
 
 // SHADETUBE_SETUP_SANDBOX=<folder>: every location the installer, the setup and an app started from them touch is
 // redirected into that folder or under HKCU\Software\ShadeTubeSandbox\<id> (id: a hash of the folder), by setting the
@@ -133,7 +134,7 @@ int runUninstallCommand();
 // Windows groups the taskbar button by it, and the media flyout names an unpackaged app after the Start menu shortcut
 // that carries the same AUMID (the shell's Apps folder). SHADETUBE_AUMID replaces it (tests; read only when set; a
 // malformed override never falls back to the real id).
-inline constexpr wchar_t kAppUserModelId[] = L"shadesofdeath.ShadeTube";
+inline constexpr wchar_t kAppUserModelId[] = L"knlb-mopok.ShadeTube.MyWave";
 std::wstring appUserModelId();
 bool appUserModelIdOverridden();
 // A test AUMID without SHADETUBE_SHORTCUT_DIR: the Start menu shortcut is the user's real one, so it is neither created

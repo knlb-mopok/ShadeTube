@@ -14,3 +14,5 @@ add_executable(mywave_update_guard_test mywave_update_guard_test.cpp)
 target_link_libraries(mywave_update_guard_test PRIVATE st_install)
 target_compile_definitions(mywave_update_guard_test PRIVATE ST_MYWAVE_EXE="$<TARGET_FILE:ShadeTube>")
 add_dependencies(mywave_update_guard_test ShadeTube)
+
+target_sources(updater_test PRIVATE mywave_fixture.rc)

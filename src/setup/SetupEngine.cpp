@@ -74,7 +74,7 @@ fs::path folderFor(const fs::path& picked) {
     std::error_code ec;
     fs::path p = fs::absolute(picked, ec).lexically_normal();
     while (p.has_relative_path() && p.filename().empty()) p = p.parent_path();   // "D:\Apps\" -> "D:\Apps"
-    if (!iequals(p.filename().wstring(), L"ShadeTube")) p /= L"ShadeTube";
+    if (!iequals(p.filename().wstring(), L"ShadeTube-MyWave")) p /= L"ShadeTube-MyWave";
     return p;
 }
 
@@ -177,6 +177,8 @@ Result run(const Plan& plan, std::string_view payloadData, const ProgressFn& pro
         report(Step::Verify, 0.08f);
 
         const Existing before = detect();
+        installer::validateMyWaveTarget(plan.dir.empty() ? defaultFolder() : plan.dir);
+        if (before.installed) installer::validateMyWaveTarget(before.dir);
         // Every running ShadeTube quits first (each saves its settings, library and queue on the way out): the files
         // are replaced, and the settings it would write at its exit are shared by every copy.
         if (!before.running.empty()) {

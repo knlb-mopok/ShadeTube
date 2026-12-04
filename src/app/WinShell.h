@@ -63,7 +63,7 @@ std::filesystem::path currentExe();
 Command commandFromArgs(const wchar_t* commandLine);  // `--command <name>` on a command line (GetCommandLineW())
 
 // Registered window message a `--command` launch posts to the running instance: wParam = Command.
-inline constexpr wchar_t kCommandMessage[] = L"ShadeTube.Command";
+inline constexpr wchar_t kCommandMessage[] = L"ShadeTube.MyWave.Command";
 // A second launch: posts `c` to the running ShadeTube (its main window "ShadeTube" of `windowClass`, else any window of
 // that class, hidden ones included). The mini player command hands over the foreground right. False: none found.
 bool forwardCommand(Command c, const wchar_t* windowClass = L"ShadeTube.Window");

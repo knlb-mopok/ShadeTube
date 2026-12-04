@@ -266,10 +266,10 @@ Link parse(std::string_view text) {
     }
     if (s.empty() || s.find_first_of(kSpace) != std::string_view::npos) return {};
     if (startsWithNoCase(s, "spotify:")) return parseSpotifyUri(s);
-    if (startsWithNoCase(s, "shadetube:")) {
+    const bool myWave = startsWithNoCase(s, "shadetube-mywave:"); if (myWave || startsWithNoCase(s, "shadetube:")) {
         // shadetube://jam/<token> and shadetube://blend/<token>: the token is base64url (60..400 characters); browsers
         // may add a trailing '/'.
-        constexpr std::string_view jam = "shadetube://jam/", blend = "shadetube://blend/";
+        const std::string_view jam = myWave ? "shadetube-mywave://jam/" : "shadetube://jam/", blend = myWave ? "shadetube-mywave://blend/" : "shadetube://blend/";
         const bool isBlend = startsWithNoCase(s, blend);
         std::string_view token = startsWithNoCase(s, jam) ? s.substr(jam.size()) : isBlend ? s.substr(blend.size()) : std::string_view{};
         while (!token.empty() && token.back() == '/') token.remove_suffix(1);

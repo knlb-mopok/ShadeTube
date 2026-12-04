@@ -39,9 +39,9 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ShadeTube";
-constexpr wchar_t kWindowClass[] = L"ShadeTube.Window";   // ui::Window (main window and mini player)
-constexpr wchar_t kMutexName[] = L"Local\\ShadeTube.SingleInstance";   // main.cpp's single-instance mutex
+constexpr wchar_t kUninstallKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ShadeTube-MyWave";
+constexpr wchar_t kWindowClass[] = L"ShadeTube.MyWave.Window";   // ui::Window (main window and mini player)
+constexpr wchar_t kMutexName[] = L"Local\\ShadeTube.MyWave.SingleInstance";   // main.cpp's single-instance mutex
 constexpr int kExitCancelled = 1602;   // ERROR_INSTALL_USEREXIT
 
 // User-facing failures: the text in the UI language, thrown as UTF-8 (AboutSettings / the --uninstall report show it as is).
@@ -222,6 +222,7 @@ std::vector<fs::path> uninstallNow(bool removeUserData) {
     const Locations loc = locations();
     const auto installed = installedExe();
     const fs::path dir = installed ? installed->parent_path() : loc.dir;
+    validateMyWaveTarget(dir);
     unregister();
     std::vector<fs::path> later;
     std::error_code ec;
@@ -520,15 +521,15 @@ Locations locations() {
     } else {
         fs::path base = knownFolder(FOLDERID_UserProgramFiles);   // %LOCALAPPDATA%\Programs
         if (base.empty()) base = knownFolder(FOLDERID_LocalAppData) / L"Programs";
-        l.dir = base / L"ShadeTube";
+        l.dir = base / L"ShadeTube-MyWave";
     }
     l.exe = l.dir / L"ShadeTube.exe";
     fs::path links = env(L"SHADETUBE_SHORTCUT_DIR");
     if (links.empty()) links = knownFolder(FOLDERID_Programs);
-    l.shortcut = links / L"ShadeTube.lnk";
+    l.shortcut = links / L"ShadeTube-MyWave.lnk";
     fs::path desktop = env(L"SHADETUBE_DESKTOP_DIR");
     if (desktop.empty()) desktop = knownFolder(FOLDERID_Desktop);
-    l.desktopShortcut = desktop / L"ShadeTube.lnk";
+    l.desktopShortcut = desktop / L"ShadeTube-MyWave.lnk";
     l.uninstallKey = kUninstallKey;
     if (std::wstring k = env(L"SHADETUBE_UNINSTALL_KEY"); !k.empty()) {
         // Always HKCU: a hive prefix is stripped ("HKCU\Software\X" and "Software\X" mean the same key). A malformed
@@ -596,7 +597,7 @@ void writeRegistration(const fs::path& exe) {
         const LSTATUS s = RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof value);
         if (s != ERROR_SUCCESS) err = s;
     };
-    sz(L"DisplayName", L"ShadeTube");
+    sz(L"DisplayName", L"ShadeTube MyWave");
     sz(L"DisplayVersion", toWide(updater::normalizeVersion(updater::fileProductVersion(exe))));
     sz(L"Publisher", L"ShadeTube");
     sz(L"DisplayIcon", exe.wstring() + L",0");
@@ -648,17 +649,56 @@ bool shortcutPointsAt(const fs::path& lnk, const fs::path& exe) {
 
 // ---- Install / uninstall --------------------------------------------------------------------------------------
 
+void validateMyWaveTarget(const fs::path& dir) {
+    std::error_code ec;
+
+    if (dir.empty())
+        fail(L"MyWave: empty installation path.");
+
+    fs::path upstreamBase = knownFolder(FOLDERID_UserProgramFiles);
+    if (upstreamBase.empty())
+        upstreamBase = knownFolder(FOLDERID_LocalAppData) / L"Programs";
+
+    const auto target = fs::weakly_canonical(fs::absolute(dir), ec);
+    if (ec)
+        fail(L"MyWave: cannot resolve installation path.");
+
+    const auto upstream = fs::weakly_canonical(upstreamBase / L"ShadeTube", ec);
+    if (ec)
+        fail(L"MyWave: cannot resolve original installation path.");
+
+    for (auto p = target; !p.empty(); p = p.parent_path()) {
+        if (samePath(p, upstream))
+            fail(L"MyWave: original ShadeTube installation is protected.");
+        if (p == p.parent_path()) break;
+    }
+
+    const auto exe = target / L"ShadeTube.exe";
+    const bool exists = fs::exists(exe, ec);
+
+    if (ec)
+        fail(L"MyWave: cannot inspect installation target.");
+
+    if (exists && updater::fileMyWaveVersion(exe).empty())
+        fail(L"MyWave: refusing to overwrite a non-MyWave executable.");
+}
+
 void install(const fs::path& sourceExe, const InstallOptions& options) {
     const Locations loc = locations();
     const fs::path dir = options.dir.empty() ? loc.dir : options.dir;
     const fs::path exe = dir / L"ShadeTube.exe";
     std::error_code ec;
+    validateMyWaveTarget(dir);
+
+    if (updater::fileMyWaveVersion(sourceExe).empty())
+        fail(L"MyWave: source executable has no MyWave marker.");
+
     fs::create_directories(dir, ec);
     if (ec || !fs::is_directory(dir, ec)) fail(i18n::format(tr(L"Kurulum klasörü oluşturulamadı ({})."), {dir.wstring()}));
     if (!samePath(sourceExe, exe)) {
         // Copy next to the target first, then replace it in one rename: never a half-written ShadeTube.exe.
         const fs::path tmp = dir / L"ShadeTube.exe.tmp";
-        if (!CopyFileW(sourceExe.c_str(), tmp.c_str(), FALSE))
+        if (!CopyFileW(sourceExe.c_str(), tmp.c_str(), TRUE))
             fail(i18n::format(tr(L"ShadeTube kurulum klasörüne kopyalanamadı ({})."), {winError(GetLastError())}));
         if (!MoveFileExW(tmp.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             // An older installed exe that is still mapped (running in another session) cannot be overwritten, but it
@@ -747,13 +787,13 @@ void unregister() {
     // copy that is still used registers itself again at its next start).
     if (!testLocationsWithoutTestAppId()) {
         HKEY k = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\shadetube\\shell\\open\\command", 0, KEY_QUERY_VALUE, &k) ==
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\shadetube-mywave\\shell\\open\\command", 0, KEY_QUERY_VALUE, &k) ==
             ERROR_SUCCESS) {
             std::wstring cmd = regString(k, nullptr), exe = loc.exe.wstring();
             RegCloseKey(k);
             for (auto* s : {&cmd, &exe})
                 for (auto& ch : *s) ch = static_cast<wchar_t>(towlower(ch));
-            if (!exe.empty() && cmd.find(exe) != std::wstring::npos) RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\shadetube");
+            if (!exe.empty() && cmd.find(exe) != std::wstring::npos) RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\shadetube-mywave");
         }
     }
     // "Windows ile başlat": the Run value would start the removed exe at sign-in. (A portable copy that is still used
@@ -856,6 +896,7 @@ int runUninstallCommand() {
         if (!quiet) message(tr(L"ShadeTube bu bilgisayarda kurulu değil."), false);
     } else {
         const fs::path dir = installed ? installed->parent_path() : loc.dir;
+    validateMyWaveTarget(dir);
         // The copy running from the install folder keeps it in use and has to go; copies running from anywhere else
         // (portable, dev) only matter when the shared data folder is deleted too.
         std::vector<Instance> inDir, others;
@@ -929,7 +970,7 @@ AppIdentity readAppIdentity() {
 bool registerAppIdentity(const fs::path& iconPng) {
     const AppIdentity now = readAppIdentity();
     const std::wstring icon = iconPng.wstring();
-    if (now.exists && now.displayName == L"ShadeTube" && now.iconUri == icon) return false;
+    if (now.exists && now.displayName == L"ShadeTube MyWave" && now.iconUri == icon) return false;
     HKEY key = nullptr;
     LSTATUS st = RegCreateKeyExW(HKEY_CURRENT_USER, appIdKey().c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr,
                                  &key, nullptr);
@@ -942,7 +983,7 @@ bool registerAppIdentity(const fs::path& iconPng) {
                                          static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
         if (s != ERROR_SUCCESS) st = s;
     };
-    sz(L"DisplayName", L"ShadeTube");   // brand name, never translated
+    sz(L"DisplayName", L"ShadeTube MyWave");   // brand name, never translated
     sz(L"IconUri", icon);
     RegCloseKey(key);
     if (st != ERROR_SUCCESS) ST_LOG_WARN("identity", "AppUserModelId values not written: {}", toUtf8(winError(static_cast<DWORD>(st))));

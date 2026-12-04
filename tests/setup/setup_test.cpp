@@ -401,11 +401,11 @@ void testEngineLogic() {
     e.version = "0.12.0";
     e.exeMissing = true;
     CHECK(actionFor(e, "0.13.0") == Action::Repair);
-    CHECK(folderFor(L"D:\\Apps") == fs::path(L"D:\\Apps\\ShadeTube"));
-    CHECK(folderFor(L"D:\\Apps\\") == fs::path(L"D:\\Apps\\ShadeTube"));
-    CHECK(folderFor(L"D:\\Apps\\ShadeTube") == fs::path(L"D:\\Apps\\ShadeTube"));
-    CHECK(folderFor(L"d:\\apps\\shadetube") == fs::path(L"d:\\apps\\shadetube"));
-    CHECK(folderFor(L"D:\\") == fs::path(L"D:\\ShadeTube"));
+    CHECK(folderFor(L"D:\\Apps") == fs::path(L"D:\\Apps\\ShadeTube-MyWave"));
+    CHECK(folderFor(L"D:\\Apps\\") == fs::path(L"D:\\Apps\\ShadeTube-MyWave"));
+    CHECK(folderFor(L"D:\\Apps\\ShadeTube-MyWave") == fs::path(L"D:\\Apps\\ShadeTube-MyWave"));
+    CHECK(folderFor(L"d:\\apps\\shadetube-mywave") == fs::path(L"d:\\apps\\shadetube-mywave"));
+    CHECK(folderFor(L"D:\\") == fs::path(L"D:\\ShadeTube-MyWave"));
     CHECK(writable(root()));
     CHECK(writable(root() / "not" / "there" / "yet"));   // its nearest existing parent decides
     std::wstring missingDrive;
@@ -426,6 +426,24 @@ void testEngine() {
     const payload::Info info = payload::read(payloadData);
     const ins::Locations loc = ins::locations();
     const fs::path dataDir = envPath(L"SHADETUBE_DATA_DIR");
+
+    section("MyWave: protect foreign executables");
+    {
+        const fs::path protectedDir = root() / "sandbox" / "protected-target";
+        const fs::path foreignExe = protectedDir / "ShadeTube.exe";
+        writeAll(foreignExe, "foreign executable");
+
+        ins::InstallOptions protectedOptions;
+        protectedOptions.dir = protectedDir;
+
+        CHECK_THROWS(ins::install(ST_APP_EXE, protectedOptions), "non-MyWave executable");
+        CHECK(readAll(foreignExe) == "foreign executable");
+
+        protectedOptions.dir = protectedDir / "fresh-target";
+        CHECK_THROWS(ins::install(foreignExe, protectedOptions), "no MyWave marker");
+        CHECK(!present(protectedOptions.dir));
+        CHECK(readAll(foreignExe) == "foreign executable");
+    }
 
     section("engine: fresh install");
     Existing e = detect();
@@ -454,7 +472,7 @@ void testEngine() {
     for (const wchar_t* f : {L"LICENSE.txt", L"THIRD_PARTY_NOTICES.md", L"OFL.txt"}) CHECK(present(loc.dir / f));
     CHECK(!present(loc.dir / L"ShadeTube.exe.tmp"));
     const ins::Registration reg = ins::readRegistration();
-    CHECK(reg.exists && reg.displayName == L"ShadeTube" && reg.displayVersion == st::toWide(info.version));
+    CHECK(reg.exists && reg.displayName == L"ShadeTube MyWave" && reg.displayVersion == st::toWide(info.version));
     CHECK(reg.installLocation == loc.dir.wstring());
     CHECK(reg.uninstallString == L"\"" + r.exe.wstring() + L"\" --uninstall");
     CHECK(reg.quietUninstallString == L"\"" + r.exe.wstring() + L"\" --uninstall --quiet");

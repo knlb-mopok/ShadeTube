@@ -78,7 +78,7 @@ bool highContrastOn() {
 }
 
 std::wstring& classNameStorage() {
-    static std::wstring name = L"ShadeTube.Window";
+    static std::wstring name = L"ShadeTube.MyWave.Window";
     return name;
 }
 
