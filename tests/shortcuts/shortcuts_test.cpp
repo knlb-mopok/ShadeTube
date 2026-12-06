@@ -322,13 +322,13 @@ static void testAutostart() {
     // Windows' startup-apps switch: 03 = disabled by the user, cleared when turned on here.
     CHECK(!autostart::disabledByWindows());
     const BYTE disabled[12] = {3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, autostart::approvedKey().c_str(), L"ShadeTube", REG_BINARY, disabled,
+    CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, autostart::approvedKey().c_str(), L"ShadeTube-MyWave", REG_BINARY, disabled,
                           sizeof disabled) == ERROR_SUCCESS);
     CHECK(autostart::disabledByWindows());
     autostart::clearWindowsDisabled();
     CHECK(!autostart::disabledByWindows());
     const BYTE enabled[12] = {2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    RegSetKeyValueW(HKEY_CURRENT_USER, autostart::approvedKey().c_str(), L"ShadeTube", REG_BINARY, enabled, sizeof enabled);
+    RegSetKeyValueW(HKEY_CURRENT_USER, autostart::approvedKey().c_str(), L"ShadeTube-MyWave", REG_BINARY, enabled, sizeof enabled);
     CHECK(!autostart::disabledByWindows());
     // Off: the value goes.
     CHECK(!autostart::sync(false, moved));

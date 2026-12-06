@@ -17,6 +17,7 @@
 #include "app/Autostart.h"
 #include "app/Installer.h"
 #include "app/Updater.h"
+#include "app/MyWaveWatchdog.h"
 #include "core/Utf.h"
 #include "setup/Payload.h"
 #include "setup/SetupArgs.h"
@@ -25,6 +26,7 @@
 #include <windows.h>
 #include <objbase.h>
 
+#include <nlohmann/json.hpp>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -526,6 +528,448 @@ void testEngine() {
         CHECK(readAll(r.exe) == readAll(ST_APP_EXE));
     }
 
+    section("MyWave: persistent recovery backup");
+    {
+        const fs::path backup =
+            r.exe.parent_path() / "ShadeTube.mywave-backup.exe";
+
+        CHECK_THROWS(up::createMyWaveBackup(fs::path(ST_APP_EXE)), "not authorized");
+
+        CHECK(!present(backup));
+
+        writeAll(backup, "existing recovery copy");
+        CHECK_THROWS(up::createMyWaveBackup(r.exe), "backup already exists");
+        CHECK(readAll(backup) == "existing recovery copy");
+
+        fs::remove(backup);
+
+        CHECK(up::createMyWaveBackup(r.exe) == backup);
+        CHECK(present(backup));
+        CHECK(readAll(backup) == readAll(r.exe));
+        CHECK(up::sha256File(backup) == up::sha256File(r.exe));
+        CHECK(!up::isUpdaterFileName(backup));
+
+        CHECK_THROWS(up::createMyWaveBackup(r.exe), "backup already exists");
+        CHECK(readAll(backup) == readAll(r.exe));
+
+        fs::remove(backup);
+    }
+
+    section("MyWave: recovery journal");
+    {
+        const fs::path backup =
+            r.exe.parent_path() / "ShadeTube.mywave-backup.exe";
+
+        const fs::path journal =
+            r.exe.parent_path() / "ShadeTube.mywave-update.json";
+
+        const fs::path temp =
+            r.exe.parent_path() / "ShadeTube.mywave-update.json.tmp";
+
+        const std::string oldVersion = up::fileMyWaveVersion(r.exe);
+        const std::string oldHash = up::sha256File(r.exe);
+        const std::string nextVersion = "0.3.8";
+        const std::string nextHash(64, 'a');
+
+        CHECK(!present(backup));
+        CHECK(!present(journal));
+
+        CHECK_THROWS(
+            up::writeMyWaveRecoveryJournal(r.exe, nextVersion, nextHash),
+            "backup is missing");
+
+        CHECK(!present(journal));
+
+        CHECK(up::createMyWaveBackup(r.exe) == backup);
+
+        CHECK_THROWS(
+            up::writeMyWaveRecoveryJournal(r.exe, oldVersion, nextHash),
+            "invalid journal version");
+
+        CHECK_THROWS(
+            up::writeMyWaveRecoveryJournal(r.exe, "0.0.1", nextHash),
+            "invalid journal version");
+
+        CHECK_THROWS(
+            up::writeMyWaveRecoveryJournal(r.exe, "invalid", nextHash),
+            "invalid journal version");
+
+        CHECK_THROWS(
+            up::writeMyWaveRecoveryJournal(r.exe, nextVersion, "bad-hash"),
+            "invalid journal hash");
+
+        CHECK(!present(journal));
+
+        writeAll(temp, "existing temporary journal");
+
+        CHECK_THROWS(
+            up::writeMyWaveRecoveryJournal(r.exe, nextVersion, nextHash),
+            "cannot create recovery journal");
+
+        CHECK(readAll(temp) == "existing temporary journal");
+        fs::remove(temp);
+
+        CHECK(up::writeMyWaveRecoveryJournal(
+            r.exe, nextVersion, nextHash) == journal);
+
+        CHECK(present(journal));
+        CHECK(!present(temp));
+
+        const std::string saved = readAll(journal);
+        const auto data = nlohmann::json::parse(saved);
+
+        CHECK(data.at("schema") == 1);
+        CHECK(data.at("state") == "prepared");
+        CHECK(data.at("old_version") == oldVersion);
+        CHECK(data.at("new_version") == nextVersion);
+        CHECK(data.at("old_sha256") == oldHash);
+        CHECK(data.at("new_sha256") == nextHash);
+        CHECK(data.at("target") == "ShadeTube.exe");
+        CHECK(data.at("backup") == "ShadeTube.mywave-backup.exe");
+
+        CHECK_THROWS(
+            up::writeMyWaveRecoveryJournal(r.exe, nextVersion, nextHash),
+            "journal already exists");
+
+        CHECK(readAll(journal) == saved);
+        CHECK(up::sha256File(backup) == oldHash);
+        CHECK(up::sha256File(r.exe) == oldHash);
+
+        section("MyWave: recovery journal validation");
+
+        const auto parsed = up::readMyWaveRecoveryJournal(r.exe);
+
+        CHECK(parsed.oldVersion == oldVersion);
+        CHECK(parsed.newVersion == nextVersion);
+        CHECK(parsed.oldHash == oldHash);
+        CHECK(parsed.newHash == nextHash);
+
+        writeAll(journal, "{broken json");
+        CHECK_THROWS(
+            up::readMyWaveRecoveryJournal(r.exe),
+            "invalid recovery journal");
+
+        auto invalid = data;
+        invalid["schema"] = 999;
+        writeAll(journal, invalid.dump());
+        CHECK_THROWS(
+            up::readMyWaveRecoveryJournal(r.exe),
+            "invalid recovery journal");
+
+        invalid = data;
+        invalid["target"] = "../ShadeTube.exe";
+        writeAll(journal, invalid.dump());
+        CHECK_THROWS(
+            up::readMyWaveRecoveryJournal(r.exe),
+            "invalid recovery journal");
+
+        invalid = data;
+        invalid["backup"] = "foreign.exe";
+        writeAll(journal, invalid.dump());
+        CHECK_THROWS(
+            up::readMyWaveRecoveryJournal(r.exe),
+            "invalid recovery journal");
+
+        invalid = data;
+        invalid["new_version"] = oldVersion;
+        writeAll(journal, invalid.dump());
+        CHECK_THROWS(
+            up::readMyWaveRecoveryJournal(r.exe),
+            "invalid recovery journal");
+
+        invalid = data;
+        invalid["old_sha256"] = "invalid";
+        writeAll(journal, invalid.dump());
+        CHECK_THROWS(
+            up::readMyWaveRecoveryJournal(r.exe),
+            "invalid recovery journal");
+
+        writeAll(journal, std::string(4097, 'x'));
+        CHECK_THROWS(
+            up::readMyWaveRecoveryJournal(r.exe),
+            "unsafe recovery journal");
+
+        writeAll(journal, saved);
+        CHECK(up::readMyWaveRecoveryJournal(r.exe).oldHash == oldHash);
+        CHECK(up::sha256File(r.exe) == oldHash);
+        CHECK(up::sha256File(backup) == oldHash);
+
+        section("MyWave: recovery state inspection");
+
+        using RecoveryState = up::MyWaveRecoveryState;
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Original);
+
+        CHECK_THROWS(
+            up::inspectMyWaveRecovery(fs::path(ST_APP_EXE)),
+            "not registered");
+
+        const fs::path parked =
+            r.exe.parent_path() / "recovery-inspection.bak";
+
+        fs::rename(r.exe, parked);
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Missing);
+
+        writeAll(r.exe, "foreign executable");
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Unexpected);
+
+        CHECK(readAll(r.exe) == "foreign executable");
+
+        fs::remove(r.exe);
+        fs::rename(parked, r.exe);
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Original);
+
+        {
+            std::ofstream out(backup,
+                std::ios::binary | std::ios::app);
+            out << "tampered backup";
+        }
+
+        CHECK_THROWS(
+            up::inspectMyWaveRecovery(r.exe),
+            "backup hash mismatch");
+
+        fs::remove(backup);
+        fs::copy_file(r.exe, backup);
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Original);
+
+        section("MyWave: restore missing executable");
+
+        CHECK_THROWS(
+            up::restoreMyWaveMissingTarget(r.exe),
+            "target is not missing");
+
+        fs::remove(r.exe);
+        CHECK(!present(r.exe));
+
+        const fs::path restoreTemp =
+            r.exe.parent_path() / "ShadeTube.mywave-restore.tmp";
+
+        writeAll(restoreTemp, "existing staging file");
+
+        CHECK_THROWS(
+            up::restoreMyWaveMissingTarget(r.exe),
+            "cannot create recovery staging file");
+
+        CHECK(readAll(restoreTemp) == "existing staging file");
+        CHECK(!present(r.exe));
+
+        fs::remove(restoreTemp);
+
+        writeAll(r.exe, "foreign executable");
+
+        CHECK_THROWS(
+            up::restoreMyWaveMissingTarget(r.exe),
+            "target is not missing");
+
+        CHECK(readAll(r.exe) == "foreign executable");
+        fs::remove(r.exe);
+
+        up::restoreMyWaveMissingTarget(r.exe);
+
+        CHECK(present(r.exe));
+        CHECK(!present(restoreTemp));
+        CHECK(present(backup));
+        CHECK(present(journal));
+
+        CHECK(up::sha256File(r.exe) == oldHash);
+        CHECK(up::sha256File(backup) == oldHash);
+        CHECK(readAll(r.exe) == readAll(ST_APP_EXE));
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Original);
+
+        section("MyWave: rollback updated executable");
+
+        fs::remove(journal);
+
+        const fs::path nextExe = ST_MYWAVE_RECOVERY_EXE;
+        const std::string realNextHash = up::sha256File(nextExe);
+
+        up::verifyMyWaveExe(nextExe, nextVersion);
+
+        CHECK(realNextHash != oldHash);
+
+        CHECK(up::writeMyWaveRecoveryJournal(
+            r.exe, nextVersion, realNextHash) == journal);
+
+        CHECK_THROWS(
+            up::rollbackMyWaveUpdatedTarget(r.exe),
+            "target is not updated");
+
+        fs::copy_file(nextExe, r.exe,
+                      fs::copy_options::overwrite_existing);
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Updated);
+
+        const fs::path failed =
+            r.exe.parent_path() / "ShadeTube.mywave-failed.exe";
+
+        writeAll(failed, "existing failed executable");
+
+        CHECK_THROWS(
+            up::rollbackMyWaveUpdatedTarget(r.exe),
+            "cannot preserve failed executable");
+
+        CHECK(readAll(failed) == "existing failed executable");
+        CHECK(up::sha256File(r.exe) == realNextHash);
+
+        fs::remove(failed);
+
+        {
+            std::ofstream out(r.exe,
+                std::ios::binary | std::ios::app);
+            out << "tampered update";
+        }
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Unexpected);
+
+        CHECK_THROWS(
+            up::rollbackMyWaveUpdatedTarget(r.exe),
+            "target is not updated");
+
+        CHECK(!present(failed));
+
+        fs::copy_file(nextExe, r.exe,
+                      fs::copy_options::overwrite_existing);
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Updated);
+
+        up::rollbackMyWaveUpdatedTarget(r.exe);
+
+        CHECK(up::inspectMyWaveRecovery(r.exe) ==
+              RecoveryState::Original);
+
+        CHECK(up::sha256File(r.exe) == oldHash);
+        CHECK(up::sha256File(backup) == oldHash);
+        CHECK(up::sha256File(failed) == realNextHash);
+
+        CHECK(present(journal));
+        CHECK(present(backup));
+
+        CHECK_THROWS(
+            up::rollbackMyWaveUpdatedTarget(r.exe),
+            "target is not updated");
+
+        fs::remove(failed);
+        fs::remove(journal);
+        fs::remove(backup);
+    }
+
+    section("MyWave: watchdog startup monitoring");
+    {
+        namespace wd = st::app::watchdog;
+
+        using Result = wd::StartupResult;
+
+        const HANDLE ready =
+            CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+        const HANDLE live =
+            OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
+
+        CHECK(ready != nullptr);
+        CHECK(live != nullptr);
+
+        if (ready && live) {
+            CHECK(wd::waitForStartup(
+                nullptr, ready, 0) == Result::Failed);
+
+            CHECK(wd::waitForStartup(
+                live, nullptr, 0) == Result::Failed);
+
+            CHECK(wd::waitForStartup(
+                ready, ready, 0) == Result::Failed);
+
+            CHECK(wd::waitForStartup(
+                live, ready, 30) == Result::TimedOut);
+
+            CHECK(SetEvent(ready));
+
+            CHECK(wd::waitForStartup(
+                live, ready, 1000) == Result::Ready);
+
+            CHECK(ResetEvent(ready));
+
+            HANDLE child = start(
+                fs::path(ST_MYWAVE_RECOVERY_EXE), L"");
+
+            CHECK(child != nullptr);
+
+            if (child) {
+                CHECK(wd::waitForStartup(
+                    child, ready, 5000) == Result::Exited);
+
+                DWORD exitCode = 0;
+
+                CHECK(GetExitCodeProcess(child, &exitCode));
+                CHECK(exitCode == 99);
+
+                CHECK(SetEvent(ready));
+
+                CHECK(wd::waitForStartup(
+                    child, ready, 1000) == Result::Exited);
+
+                CloseHandle(child);
+            }
+        }
+
+        if (live) CloseHandle(live);
+        if (ready) CloseHandle(ready);
+    }
+
+    section("MyWave: monitored child launch");
+    {
+        namespace wd = st::app::watchdog;
+
+        wd::MonitoredChild child;
+
+        CHECK(!wd::launchMonitored(
+            fs::path(L"relative.exe"), child));
+
+        CHECK(!wd::signalStartupReady(L"invalid"));
+        CHECK(!wd::signalStartupReady(
+            L"--mywave-ready-handle=0"));
+
+        CHECK(!wd::signalStartupReady(
+            L"--mywave-ready-handle=123abc"));
+
+        CHECK(!wd::signalStartupReady(
+            L"--mywave-ready-handle=9999999999999999999999999"));
+
+        CHECK(wd::launchMonitored(
+            fs::path(ST_MYWAVE_RECOVERY_EXE), child));
+
+        if (child.process && child.ready) {
+            CHECK(wd::waitForStartup(
+                child.process, child.ready, 5000) ==
+                wd::StartupResult::Ready);
+
+            CHECK(WaitForSingleObject(
+                child.process, 0) == WAIT_TIMEOUT);
+
+            CHECK(!wd::launchMonitored(
+                fs::path(ST_MYWAVE_RECOVERY_EXE), child));
+
+            // Stop only the test fixture we just launched.
+            TerminateProcess(child.process, 0);
+            CHECK(WaitForSingleObject(
+                child.process, 5000) == WAIT_OBJECT_0);
+        }
+    }
+
     section("engine: repair with other options");
     p.action = Action::Repair;
     p.desktop = false;
@@ -542,6 +986,61 @@ void testEngine() {
     r = run(p, payloadData);
     CHECK(r.ok && present(loc.desktopShortcut));
     fs::remove(loc.desktopShortcut);
+
+    section("MyWave: real application health check");
+    {
+        namespace wd = st::app::watchdog;
+
+        CHECK(ins::isRegisteredMyWaveTarget(r.exe));
+
+        wd::MonitoredChild child;
+
+        CHECK(wd::launchMonitored(r.exe, child));
+
+        if (child.process && child.ready) {
+            const auto result = wd::waitForStartup(
+                child.process, child.ready, 30000);
+
+            CHECK(result == wd::StartupResult::Ready);
+
+            CHECK(WaitForSingleObject(
+                child.process, 0) == WAIT_TIMEOUT);
+
+            const HWND hwnd = FindWindowW(
+                ins::instanceClass().c_str(), L"ShadeTube");
+
+            DWORD pid = 0;
+
+            const DWORD thread = hwnd
+                ? GetWindowThreadProcessId(hwnd, &pid)
+                : 0;
+
+            CHECK(thread != 0);
+            CHECK(pid == GetProcessId(child.process));
+
+            if (thread && pid == GetProcessId(child.process)) {
+                CHECK(PostThreadMessageW(
+                    thread, WM_QUIT, 0, 0));
+            }
+
+            const DWORD stopped =
+                WaitForSingleObject(child.process, 15000);
+
+            CHECK(stopped == WAIT_OBJECT_0);
+
+            if (stopped != WAIT_OBJECT_0) {
+                TerminateProcess(child.process, 98);
+                WaitForSingleObject(child.process, 5000);
+            }
+
+            DWORD exitCode = 99;
+
+            CHECK(GetExitCodeProcess(
+                child.process, &exitCode));
+
+            CHECK(exitCode == 0);
+        }
+    }
 
     section("engine: update while ShadeTube runs from the install folder");
     // This build's app, started from the install folder (it inherits the sandbox: profile, window class, mutex).

@@ -1,4 +1,5 @@
 #include "app/App.h"
+#include "app/MyWaveWatchdog.h"
 
 #ifndef _WIN32
 #include "app/WinCompat_linux.h"   // the Win32 names of the dev switches (GetEnvironmentVariableW...)
@@ -1724,6 +1725,21 @@ int App::run() {
         if (now >= nextHousekeeping) {
             housekeeping();
             nextHousekeeping = now + 2000;
+
+#ifdef _WIN32
+            if (!options_.myWaveReadyArgument.empty()) {
+                if (watchdog::signalStartupReady(
+                        options_.myWaveReadyArgument)) {
+                    ST_LOG_INFO("update",
+                        "MyWave startup health check passed.");
+                } else {
+                    ST_LOG_WARN("update",
+                        "MyWave startup health signal failed.");
+                }
+
+                options_.myWaveReadyArgument.clear();
+            }
+#endif
         }
         if (now >= nextSmtc) {
             if (player_ && player_->isPlaying()) syncSmtc();

@@ -2,6 +2,7 @@
 #include "app/App.h"
 #include "app/Autostart.h"
 #include "app/Installer.h"
+#include "app/Updater.h"
 #include "app/JamInvite.h"
 #include "app/ProxySettings.h"
 #include "app/ThemeStudio.h"
@@ -39,7 +40,15 @@ static st::app::LaunchOptions parseArgs() {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; ++i) {
         const std::wstring a = argv[i];
-        if (a == L"--preview") o.preview = true;
+        if (a.starts_with(L"--mywave-ready-handle=")) {
+            if (GetEnvironmentVariableW(
+                    L"SHADETUBE_SETUP_SANDBOX", nullptr, 0) > 0 &&
+                st::app::installer::isRegisteredMyWaveTarget(
+                    st::app::updater::currentExe())) {
+                o.myWaveReadyArgument = a;
+            }
+        }
+        else if (a == L"--preview") o.preview = true;
         else if (a == L"--login") o.login = true;
         else if (a == L"--play" && i + 1 < argc) o.previewPlay = st::toUtf8(argv[++i]);
         else if (a == L"--download" && i + 1 < argc) o.download = st::toUtf8(argv[++i]);

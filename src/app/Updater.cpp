@@ -819,6 +819,399 @@ bool isUpdaterFileName(const fs::path& name) {
 }
 
 #ifdef _WIN32
+fs::path createMyWaveBackup(const fs::path& target) {
+    if (!installer::isRegisteredMyWaveTarget(target))
+        fail("MyWave: backup target is not authorized.");
+
+    const fs::path backup =
+        target.parent_path() / L"ShadeTube.mywave-backup.exe";
+
+    const std::string version = fileMyWaveVersion(target);
+    const std::string originalHash = sha256File(target);
+
+    if (!CopyFileW(target.c_str(), backup.c_str(), TRUE))
+        fail("MyWave: backup already exists or cannot be created.");
+
+    verifyMyWaveExe(backup, version);
+
+    if (sha256File(backup) != originalHash ||
+        sha256File(target) != originalHash)
+        fail("MyWave: backup integrity verification failed.");
+
+    const HANDLE h = CreateFileW(
+        backup.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+
+    if (h == INVALID_HANDLE_VALUE)
+        fail("MyWave: cannot open recovery copy for flushing.");
+
+    const BOOL flushed = FlushFileBuffers(h);
+    CloseHandle(h);
+
+    if (!flushed)
+        fail("MyWave: cannot flush recovery copy.");
+
+    ST_LOG_INFO("update", "MyWave recovery copy created: {}",
+                toUtf8(backup.wstring()));
+
+    return backup;
+}
+
+fs::path writeMyWaveRecoveryJournal(
+    const fs::path& target,
+    std::string_view nextVersion,
+    std::string_view nextHash) {
+
+    if (!installer::isRegisteredMyWaveTarget(target))
+        fail("MyWave: journal target is not authorized.");
+
+    const fs::path dir = target.parent_path();
+    const fs::path backup = dir / L"ShadeTube.mywave-backup.exe";
+    const fs::path journal = dir / L"ShadeTube.mywave-update.json";
+    const fs::path temp = dir / L"ShadeTube.mywave-update.json.tmp";
+
+    const std::string oldVersion = fileMyWaveVersion(target);
+
+    if (myWaveReleaseVersion("mywave-v" + std::string(nextVersion)).empty() ||
+        compareVersions(nextVersion, oldVersion) <= 0)
+        fail("MyWave: invalid journal version.");
+
+    if (nextHash.size() != 64 ||
+        !std::all_of(nextHash.begin(), nextHash.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        }))
+        fail("MyWave: invalid journal hash.");
+
+    std::error_code ec;
+
+    if (fs::exists(journal, ec) || ec)
+        fail("MyWave: recovery journal already exists.");
+
+    const DWORD attrs = GetFileAttributesW(backup.c_str());
+
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        fs::hard_link_count(backup, ec) != 1 || ec)
+        fail("MyWave: recovery backup is missing or unsafe.");
+
+    verifyMyWaveExe(backup, oldVersion);
+
+    const std::string oldHash = sha256File(target);
+
+    if (sha256File(backup) != oldHash)
+        fail("MyWave: recovery backup hash mismatch.");
+
+    const nlohmann::json data = {
+        {"schema", 1},
+        {"state", "prepared"},
+        {"old_version", oldVersion},
+        {"new_version", std::string(nextVersion)},
+        {"old_sha256", oldHash},
+        {"new_sha256", std::string(nextHash)},
+        {"target", "ShadeTube.exe"},
+        {"backup", "ShadeTube.mywave-backup.exe"}
+    };
+
+    const std::string bytes = data.dump(2) + "\n";
+
+    const HANDLE h = CreateFileW(
+        temp.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    if (h == INVALID_HANDLE_VALUE)
+        fail("MyWave: cannot create recovery journal.");
+
+    DWORD written = 0;
+
+    const bool ok =
+        WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()),
+                  &written, nullptr) &&
+        written == bytes.size() &&
+        FlushFileBuffers(h);
+
+    CloseHandle(h);
+
+    if (!ok) {
+        DeleteFileW(temp.c_str());
+        fail("MyWave: cannot write recovery journal.");
+    }
+
+    if (!MoveFileExW(temp.c_str(), journal.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp.c_str());
+        fail("MyWave: cannot commit recovery journal.");
+    }
+
+    ST_LOG_INFO("update", "MyWave recovery journal prepared.");
+
+    return journal;
+}
+
+MyWaveRecoveryJournal readMyWaveRecoveryJournal(
+    const fs::path& target) {
+
+    if (!target.is_absolute() ||
+        !iequalsW(target.filename().wstring(), L"ShadeTube.exe"))
+        fail("MyWave: invalid recovery target.");
+
+    const fs::path journal =
+        target.parent_path() / L"ShadeTube.mywave-update.json";
+
+    const HANDLE h = CreateFileW(
+        journal.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+
+    if (h == INVALID_HANDLE_VALUE)
+        fail("MyWave: cannot open recovery journal.");
+
+    BY_HANDLE_FILE_INFORMATION info{};
+
+    if (!GetFileInformationByHandle(h, &info) ||
+        GetFileType(h) != FILE_TYPE_DISK ||
+        (info.dwFileAttributes &
+            (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        info.nNumberOfLinks != 1 ||
+        info.nFileSizeHigh != 0 ||
+        info.nFileSizeLow == 0 ||
+        info.nFileSizeLow > 4096) {
+
+        CloseHandle(h);
+        fail("MyWave: unsafe recovery journal.");
+    }
+
+    std::array<char, 4096> buffer{};
+    DWORD read = 0;
+
+    const bool ok =
+        ReadFile(h, buffer.data(), info.nFileSizeLow, &read, nullptr) &&
+        read == info.nFileSizeLow;
+
+    CloseHandle(h);
+
+    if (!ok)
+        fail("MyWave: cannot read recovery journal.");
+
+    MyWaveRecoveryJournal result;
+
+    try {
+        const auto data = nlohmann::json::parse(
+            buffer.data(), buffer.data() + read);
+
+        if (!data.is_object() ||
+            data.size() != 8 ||
+            !data.at("schema").is_number_integer() ||
+            data.at("schema") != 1 ||
+            data.at("state") != "prepared" ||
+            data.at("target") != "ShadeTube.exe" ||
+            data.at("backup") != "ShadeTube.mywave-backup.exe")
+            fail("MyWave: invalid recovery journal.");
+
+        result.oldVersion = data.at("old_version").get<std::string>();
+        result.newVersion = data.at("new_version").get<std::string>();
+        result.oldHash = data.at("old_sha256").get<std::string>();
+        result.newHash = data.at("new_sha256").get<std::string>();
+
+    } catch (const std::exception&) {
+        fail("MyWave: invalid recovery journal.");
+    }
+
+    const auto validHash = [](std::string_view hash) {
+        return hash.size() == 64 &&
+            std::all_of(hash.begin(), hash.end(), [](char c) {
+                return (c >= '0' && c <= '9') ||
+                       (c >= 'a' && c <= 'f');
+            });
+    };
+
+    if (myWaveReleaseVersion("mywave-v" + result.oldVersion).empty() ||
+        myWaveReleaseVersion("mywave-v" + result.newVersion).empty() ||
+        compareVersions(result.newVersion, result.oldVersion) <= 0 ||
+        !validHash(result.oldHash) ||
+        !validHash(result.newHash))
+        fail("MyWave: invalid recovery journal.");
+
+    return result;
+}
+
+MyWaveRecoveryState inspectMyWaveRecovery(
+    const fs::path& target) {
+
+    if (!target.is_absolute() ||
+        !iequalsW(target.filename().wstring(), L"ShadeTube.exe"))
+        fail("MyWave: invalid recovery target.");
+
+    const auto reg = installer::readRegistration();
+
+    const fs::path registered =
+        fs::path(reg.installLocation) / L"ShadeTube.exe";
+
+    if (!reg.exists ||
+        reg.displayName != L"ShadeTube MyWave" ||
+        reg.installLocation.empty() ||
+        !registered.is_absolute() ||
+        !iequalsW(target.lexically_normal().wstring(),
+                  registered.lexically_normal().wstring()))
+        fail("MyWave: recovery target is not registered.");
+
+    for (auto p = target.parent_path(); !p.empty(); p = p.parent_path()) {
+        const DWORD attrs = GetFileAttributesW(p.c_str());
+
+        if (attrs == INVALID_FILE_ATTRIBUTES ||
+            !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+            fail("MyWave: unsafe recovery directory.");
+
+        if (p == p.parent_path()) break;
+    }
+
+    const auto journal = readMyWaveRecoveryJournal(target);
+
+    const fs::path backup =
+        target.parent_path() / L"ShadeTube.mywave-backup.exe";
+
+    std::error_code ec;
+
+    const DWORD backupAttrs = GetFileAttributesW(backup.c_str());
+
+    if (backupAttrs == INVALID_FILE_ATTRIBUTES ||
+        (backupAttrs & (FILE_ATTRIBUTE_DIRECTORY |
+                        FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        fs::hard_link_count(backup, ec) != 1 || ec)
+        fail("MyWave: unsafe recovery backup.");
+
+    verifyMyWaveExe(backup, journal.oldVersion);
+
+    if (sha256File(backup) != journal.oldHash)
+        fail("MyWave: recovery backup hash mismatch.");
+
+    const DWORD attrs = GetFileAttributesW(target.c_str());
+
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+
+        if (error == ERROR_FILE_NOT_FOUND ||
+            error == ERROR_PATH_NOT_FOUND) {
+            installer::validateMyWaveTarget(target.parent_path());
+            return MyWaveRecoveryState::Missing;
+        }
+
+        fail("MyWave: cannot inspect recovery target.");
+    }
+
+    if (!installer::isRegisteredMyWaveTarget(target))
+        return MyWaveRecoveryState::Unexpected;
+
+    const std::string version = fileMyWaveVersion(target);
+    const std::string hash = sha256File(target);
+
+    if (version == journal.oldVersion &&
+        hash == journal.oldHash)
+        return MyWaveRecoveryState::Original;
+
+    if (version == journal.newVersion &&
+        hash == journal.newHash)
+        return MyWaveRecoveryState::Updated;
+
+    return MyWaveRecoveryState::Unexpected;
+}
+
+void restoreMyWaveMissingTarget(const fs::path& target) {
+    if (inspectMyWaveRecovery(target) != MyWaveRecoveryState::Missing)
+        fail("MyWave: recovery target is not missing.");
+
+    const auto journal = readMyWaveRecoveryJournal(target);
+
+    const fs::path backup =
+        target.parent_path() / L"ShadeTube.mywave-backup.exe";
+
+    const fs::path temp =
+        target.parent_path() / L"ShadeTube.mywave-restore.tmp";
+
+    if (!CopyFileW(backup.c_str(), temp.c_str(), TRUE))
+        fail("MyWave: cannot create recovery staging file.");
+
+    try {
+        verifyMyWaveExe(temp, journal.oldVersion);
+
+        if (sha256File(temp) != journal.oldHash)
+            fail("MyWave: staged recovery hash mismatch.");
+
+        const HANDLE h = CreateFileW(
+            temp.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+
+        if (h == INVALID_HANDLE_VALUE)
+            fail("MyWave: cannot open recovery staging file.");
+
+        const BOOL flushed = FlushFileBuffers(h);
+        CloseHandle(h);
+
+        if (!flushed)
+            fail("MyWave: cannot flush recovery staging file.");
+
+        if (inspectMyWaveRecovery(target) != MyWaveRecoveryState::Missing)
+            fail("MyWave: recovery target changed.");
+
+        const auto latest = readMyWaveRecoveryJournal(target);
+
+        if (latest.oldHash != journal.oldHash ||
+            latest.oldVersion != journal.oldVersion ||
+            latest.newHash != journal.newHash ||
+            latest.newVersion != journal.newVersion)
+            fail("MyWave: recovery journal changed.");
+
+        if (!MoveFileExW(
+                temp.c_str(), target.c_str(),
+                MOVEFILE_WRITE_THROUGH))
+            fail("MyWave: cannot restore missing executable.");
+
+    } catch (...) {
+        DeleteFileW(temp.c_str());
+        throw;
+    }
+
+    if (inspectMyWaveRecovery(target) != MyWaveRecoveryState::Original)
+        fail("MyWave: restored executable verification failed.");
+
+    ST_LOG_INFO("update", "MyWave previous executable restored.");
+}
+
+void rollbackMyWaveUpdatedTarget(const fs::path& target) {
+    if (inspectMyWaveRecovery(target) != MyWaveRecoveryState::Updated)
+        fail("MyWave: recovery target is not updated.");
+
+    const auto journal = readMyWaveRecoveryJournal(target);
+
+    const fs::path failed =
+        target.parent_path() / L"ShadeTube.mywave-failed.exe";
+
+    if (!MoveFileExW(
+            target.c_str(), failed.c_str(),
+            MOVEFILE_WRITE_THROUGH))
+        fail("MyWave: cannot preserve failed executable.");
+
+    verifyMyWaveExe(failed, journal.newVersion);
+
+    if (sha256File(failed) != journal.newHash)
+        fail("MyWave: failed executable hash mismatch.");
+
+    const auto latest = readMyWaveRecoveryJournal(target);
+
+    if (latest.oldHash != journal.oldHash ||
+        latest.oldVersion != journal.oldVersion ||
+        latest.newHash != journal.newHash ||
+        latest.newVersion != journal.newVersion)
+        fail("MyWave: recovery journal changed.");
+
+    restoreMyWaveMissingTarget(target);
+
+    if (inspectMyWaveRecovery(target) != MyWaveRecoveryState::Original)
+        fail("MyWave: rollback verification failed.");
+
+    ST_LOG_INFO("update", "MyWave rollback completed.");
+}
+
 fs::path swapExe(const fs::path& target, const fs::path& replacement) {
     // The previous exe is parked under the first free name; existing files (a user's own ShadeTube.old.exe, a leftover
     // still in use) are never deleted or overwritten here.
@@ -926,6 +1319,9 @@ void downloadAndInstall(const Release& release, const fs::path& target, const Pr
         if (!installer::isRegisteredMyWaveTarget(target) ||
             fileMyWaveVersion(target) != running)
             fail("MyWave: update target changed or is no longer authorized.");
+        createMyWaveBackup(target);
+        writeMyWaveRecoveryJournal(
+            target, release.version, sha256File(fresh));
 #endif
         swapExe(target, fresh);
     } catch (...) {

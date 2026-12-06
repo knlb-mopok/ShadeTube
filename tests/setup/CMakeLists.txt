@@ -5,4 +5,11 @@
 add_executable(setup_test setup_test.cpp)
 target_link_libraries(setup_test PRIVATE st_setup_core)
 target_compile_definitions(setup_test PRIVATE ST_SETUP_EXE="$<TARGET_FILE:ShadeTubeSetup>" ST_APP_EXE="$<TARGET_FILE:ShadeTube>")
-add_dependencies(setup_test ShadeTubeSetup ShadeTube)
+add_executable(mywave_recovery_fixture WIN32
+    recovery_fixture.cpp
+    recovery_fixture.rc)
+
+target_compile_definitions(setup_test PRIVATE
+    ST_MYWAVE_RECOVERY_EXE="$<TARGET_FILE:mywave_recovery_fixture>")
+
+add_dependencies(setup_test ShadeTubeSetup ShadeTube mywave_recovery_fixture)

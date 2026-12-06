@@ -104,6 +104,36 @@ void extractZipEntry(const std::filesystem::path& zip, std::string_view fileName
 // PE32+ x64 GUI executable whose VERSIONINFO says ProductName "ShadeTube" and ProductVersion == expectedVersion.
 void verifyExe(const std::filesystem::path& exe, std::string_view expectedVersion);
 void verifyMyWaveExe(const std::filesystem::path& exe, std::string_view expectedMyWaveVersion);
+#ifdef _WIN32
+enum class MyWaveRecoveryState {
+    Original,
+    Updated,
+    Missing,
+    Unexpected
+};
+
+MyWaveRecoveryState inspectMyWaveRecovery(
+    const std::filesystem::path& target);
+
+void restoreMyWaveMissingTarget(const std::filesystem::path& target);
+void rollbackMyWaveUpdatedTarget(const std::filesystem::path& target);
+
+struct MyWaveRecoveryJournal {
+    std::string oldVersion;
+    std::string newVersion;
+    std::string oldHash;
+    std::string newHash;
+};
+
+MyWaveRecoveryJournal readMyWaveRecoveryJournal(
+    const std::filesystem::path& target);
+
+std::filesystem::path createMyWaveBackup(const std::filesystem::path& target);
+std::filesystem::path writeMyWaveRecoveryJournal(
+    const std::filesystem::path& target,
+    std::string_view nextVersion,
+    std::string_view nextHash);
+#endif
 // target -> the first free <dir>\ShadeTube.old.exe / ShadeTube.old-<n>.exe (recorded as a leftover first), then
 // replacement -> target. Works while `target` is running; never deletes or overwrites an existing file. On failure the
 // original is restored and std::runtime_error is thrown. Returns where the previous exe was parked.

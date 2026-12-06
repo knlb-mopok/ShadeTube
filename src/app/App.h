@@ -26,6 +26,9 @@ class Router;
 class Smtc;
 
 struct LaunchOptions {
+#ifdef _WIN32
+    std::wstring myWaveReadyArgument;
+#endif
     bool preview = false;          // --preview: open the shell without a Spotify session (UI checks)
     bool login = false;            // --login: open the Spotify WebView2 login window immediately (dev check)
     std::string previewPlay;       // --play "Artist - Title": resolve + play through the real pipeline
